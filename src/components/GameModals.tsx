@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { ITEMS, SHOP_PRODUCTS, SPLICING_RECIPES } from '../game/items';
 import { PlayerProfile, WorldSummary } from '../game/types';
+import worldLockImg from '../assets/images/breaworlds_world_lock_1796833436392.jpg';
 
 interface WorldModalProps {
   currentWorld: string;
@@ -140,7 +141,7 @@ export const ShopModal: React.FC<ShopModalProps> = ({
                 <div className="flex items-start gap-3">
                   {prod.id === 'buy_world_lock' ? (
                     <img
-                      src="/src/assets/images/breaworlds_world_lock_1796833436392.jpg"
+                      src={worldLockImg}
                       alt="World Lock"
                       referrerPolicy="no-referrer"
                       className="w-11 h-11 rounded-[3px] object-cover border border-[#3d3e47] shrink-0"

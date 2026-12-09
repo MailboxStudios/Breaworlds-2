@@ -11,7 +11,9 @@ interface TitlePortalProps {
   existingToken: string | null;
 }
 
-const BACKDROP_URL = '/src/assets/images/breaworlds_winter_backdrop_1796833436418.jpg';
+import backdropUrl from '../assets/images/breaworlds_winter_backdrop_1796833436418.jpg';
+
+const BACKDROP_URL = backdropUrl;
 
 const TAB_COPY: Record<PortalTab, { title: string; body: string; status: string }> = {
   register: {
@@ -63,37 +65,84 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
   const [authPlayer, setAuthPlayer] = useState<PlayerProfile | null>(existingPlayer);
   const [authToken, setAuthToken] = useState<string | null>(existingToken);
   const [backdropFailed, setBackdropFailed] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+
+  const checkConnection = React.useCallback(async () => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setConnStatus('offline');
+      setBannerStatus('Oops... Please Connect Back to Your Internet to play very well.');
+      return false;
+    }
+    try {
+      const res = await fetch('/api/health', { credentials: 'same-origin', cache: 'no-store' });
+      if (!res.ok) throw new Error('Offline');
+      const data = await res.json();
+      if (data.status === 'online') {
+        setConnStatus(authPlayer ? 'authenticated' : 'online');
+        setBannerStatus((prev) =>
+          prev === 'Oops... Please Connect Back to Your Internet to play very well.'
+            ? 'Welcome to the Breaworlds 2 account portal.'
+            : prev,
+        );
+        return true;
+      }
+      throw new Error('Offline');
+    } catch {
+      setConnStatus('offline');
+      setBannerStatus('Oops... Please Connect Back to Your Internet to play very well.');
+      return false;
+    }
+  }, [authPlayer]);
+
+  const handleRetryConnection = async () => {
+    setRetrying(true);
+    const [ok] = await Promise.all([
+      checkConnection(),
+      new Promise((r) => setTimeout(r, 320)),
+    ]);
+    setRetrying(false);
+    if (ok) {
+      setFeedback({ message: 'Connected! You are back online.', type: 'success' });
+    } else {
+      setFeedback({
+        message: 'Oops... Please Connect Back to Your Internet to play very well.',
+        type: 'error',
+      });
+    }
+  };
 
   useEffect(() => {
-    let cancelled = false;
-    fetch('/api/health', { credentials: 'same-origin' })
-      .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Offline'))))
-      .then((data) => {
-        if (cancelled) return;
-        if (existingPlayer) {
-          setConnStatus('authenticated');
-        } else {
-          setConnStatus(data.status === 'online' ? 'online' : 'offline');
-        }
-      })
-      .catch(() => {
-        if (!cancelled && !existingPlayer) setConnStatus('offline');
-      });
-    return () => {
-      cancelled = true;
+    checkConnection();
+    const handleOnline = () => {
+      checkConnection();
     };
-  }, [existingPlayer]);
+    const handleOffline = () => {
+      setConnStatus('offline');
+      setBannerStatus('Oops... Please Connect Back to Your Internet to play very well.');
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [checkConnection]);
 
-  // Enter key shortcut to launch game immediately when authenticated or from portal
+  // Enter key shortcut to launch game immediately when online
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Enter' && document.activeElement?.tagName !== 'INPUT' && document.activeElement?.tagName !== 'BUTTON') {
+      if (
+        e.key === 'Enter' &&
+        connStatus !== 'offline' &&
+        document.activeElement?.tagName !== 'INPUT' &&
+        document.activeElement?.tagName !== 'BUTTON'
+      ) {
         onStartGame(authPlayer, authToken, 'WINTER');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [authPlayer, authToken, onStartGame]);
+  }, [authPlayer, authToken, connStatus, onStartGame]);
 
   const handleSelectTab = (tab: PortalTab) => {
     setActiveTab(tab);
@@ -133,8 +182,15 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
       });
       setBannerStatus(`Welcome, ${result.username}! Account ready.`);
     } catch (err) {
+      const offlineMsg =
+        !navigator.onLine || err instanceof TypeError
+          ? 'Oops... Please Connect Back to Your Internet to play very well.'
+          : err instanceof Error
+          ? err.message
+          : 'Oops... Please Connect Back to Your Internet to play very well.';
+      if (!navigator.onLine || err instanceof TypeError) setConnStatus('offline');
       setFeedback({
-        message: err instanceof Error ? err.message : 'Cannot reach the account server.',
+        message: offlineMsg,
         type: 'error',
       });
     } finally {
@@ -172,8 +228,15 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
       });
       setBannerStatus('Account authenticated.');
     } catch (err) {
+      const offlineMsg =
+        !navigator.onLine || err instanceof TypeError
+          ? 'Oops... Please Connect Back to Your Internet to play very well.'
+          : err instanceof Error
+          ? err.message
+          : 'Oops... Please Connect Back to Your Internet to play very well.';
+      if (!navigator.onLine || err instanceof TypeError) setConnStatus('offline');
       setFeedback({
-        message: err instanceof Error ? err.message : 'Cannot reach the account server.',
+        message: offlineMsg,
         type: 'error',
       });
     } finally {
@@ -201,8 +264,15 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
       });
       setBannerStatus('Recovery request processed.');
     } catch (err) {
+      const offlineMsg =
+        !navigator.onLine || err instanceof TypeError
+          ? 'Oops... Please Connect Back to Your Internet to play very well.'
+          : err instanceof Error
+          ? err.message
+          : 'Oops... Please Connect Back to Your Internet to play very well.';
+      if (!navigator.onLine || err instanceof TypeError) setConnStatus('offline');
       setFeedback({
-        message: err instanceof Error ? err.message : 'Cannot reach the account server.',
+        message: offlineMsg,
         type: 'error',
       });
     } finally {
@@ -454,7 +524,7 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
                 <div
                   role="status"
                   aria-live="polite"
-                  className={`mt-3 p-2.5 border rounded-[3px] text-sm font-medium ${
+                  className={`mt-3 p-2.5 border rounded-[3px] text-sm font-medium space-y-2 ${
                     feedback.type === 'error'
                       ? 'bg-[#450a0a]/85 border-[#ef4444]/60 text-[#fecaca]'
                       : feedback.type === 'success'
@@ -462,7 +532,17 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
                       : 'bg-[#082f49]/85 border-[#38bdf8]/60 text-[#bae6fd]'
                   }`}
                 >
-                  {feedback.message}
+                  <div>{feedback.message}</div>
+                  {connStatus === 'offline' && (
+                    <button
+                      type="button"
+                      disabled={retrying}
+                      onClick={handleRetryConnection}
+                      className="game-btn px-3 py-1.5 rounded-[3px] text-xs font-bold cursor-pointer"
+                    >
+                      {retrying ? 'Retrying...' : 'Retry Connection'}
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -497,22 +577,38 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
                 </p>
               </div>
 
-              <div className="flex flex-col sm:flex-row gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => onStartGame(authPlayer, authToken, 'WINTER')}
-                  className="flex-1 h-12 px-5 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 border-2 border-emerald-900 text-white text-lg font-bold shadow-[inset_0_1px_rgba(255,255,255,0.22)] transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  {authPlayer ? `Play as ${authPlayer.username}` : 'Play as Guest'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onStartGame(authPlayer, authToken, 'START')}
-                  className="h-12 px-4 rounded-[3px] game-btn text-base font-bold cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  Enter START
-                </button>
-              </div>
+              {connStatus === 'offline' ? (
+                <div className="p-3.5 bg-[#450a0a]/85 border border-[#ef4444]/60 rounded-[3px] space-y-2.5">
+                  <p className="text-sm font-semibold text-[#fecaca]">
+                    Oops... Please Connect Back to Your Internet to play very well.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={retrying}
+                    onClick={handleRetryConnection}
+                    className="w-full h-11 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 border-2 border-emerald-900 text-white text-sm font-bold cursor-pointer disabled:opacity-60"
+                  >
+                    {retrying ? 'Retrying Connection...' : 'Retry Connection'}
+                  </button>
+                </div>
+              ) : (
+                <div className="flex flex-col sm:flex-row gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => onStartGame(authPlayer, authToken, 'WINTER')}
+                    className="flex-1 h-12 px-5 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 border-2 border-emerald-900 text-white text-lg font-bold shadow-[inset_0_1px_rgba(255,255,255,0.22)] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    {authPlayer ? `Play as ${authPlayer.username}` : 'Play as Guest'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onStartGame(authPlayer, authToken, 'START')}
+                    className="h-12 px-4 rounded-[3px] game-btn text-base font-bold cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    Enter START
+                  </button>
+                </div>
+              )}
 
               <p className="text-xs text-slate-300/90 font-sans">
                 WASD / Arrows Move · Space Jump · Click Break &amp; Build · 1-9 Hotbar · Esc Pause

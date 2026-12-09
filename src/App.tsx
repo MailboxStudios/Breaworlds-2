@@ -71,6 +71,10 @@ export default function App() {
   const [hp, setHp] = useState<number>(3);
   const [respawnCounter, setRespawnCounter] = useState<number>(0);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(gameAudio.isEnabled());
+  const [isOnline, setIsOnline] = useState<boolean>(
+    typeof navigator !== 'undefined' ? navigator.onLine : true,
+  );
+  const [retryingOnline, setRetryingOnline] = useState<boolean>(false);
   const [toast, setToast] = useState<{ msg: string; tone: 'info' | 'warn' | 'good' } | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
@@ -83,26 +87,96 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2800);
   }, []);
 
-  const loadWorldList = useCallback(async () => {
+  const verifyOnline = useCallback(async () => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setIsOnline(false);
+      return false;
+    }
     try {
-      const res = await fetch('/api/worlds');
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.worlds)) {
-          setWorldList(data.worlds);
-        }
-      }
+      const res = await fetch('/api/health', { cache: 'no-store' });
+      if (!res.ok) throw new Error('Offline');
+      setIsOnline(true);
+      return true;
     } catch {
-      // ignore offline
+      setIsOnline(false);
+      return false;
     }
   }, []);
 
+  const handleRetryOnline = useCallback(async () => {
+    setRetryingOnline(true);
+    const [ok] = await Promise.all([
+      verifyOnline(),
+      new Promise((r) => setTimeout(r, 320)),
+    ]);
+    setRetryingOnline(false);
+    if (ok) {
+      showToast('Reconnected to Breaworlds 2!', 'good');
+    } else {
+      showToast('Oops... Please Connect Back to Your Internet to play very well.', 'warn');
+    }
+  }, [showToast, verifyOnline]);
+
+  useEffect(() => {
+    const onOnline = () => {
+      verifyOnline();
+    };
+    const onOffline = () => {
+      setIsOnline(false);
+    };
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+
+    const heartbeat = window.setInterval(() => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setIsOnline(false);
+      } else {
+        fetch('/api/health', { cache: 'no-store' })
+          .then((r) => setIsOnline(r.ok))
+          .catch(() => setIsOnline(false));
+      }
+    }, 10000);
+
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      window.clearInterval(heartbeat);
+    };
+  }, [verifyOnline]);
+
+  const loadWorldList = useCallback(async () => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setIsOnline(false);
+      return;
+    }
+    try {
+      const res = await fetch('/api/worlds', { cache: 'no-store' });
+      if (!res.ok) throw new Error('Offline');
+      const data = await res.json();
+      if (Array.isArray(data.worlds)) {
+        setWorldList(data.worlds);
+        setIsOnline(true);
+      }
+    } catch {
+      setIsOnline(false);
+      showToast('Oops... Please Connect Back to Your Internet to play very well.', 'warn');
+    }
+  }, [showToast]);
+
   const enterWorld = useCallback(
     async (worldName: string) => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setIsOnline(false);
+        showToast('Oops... Please Connect Back to Your Internet to play very well.', 'warn');
+        return;
+      }
       try {
-        const res = await fetch(`/api/worlds/${encodeURIComponent(worldName)}`);
+        const res = await fetch(`/api/worlds/${encodeURIComponent(worldName)}`, {
+          cache: 'no-store',
+        });
         if (!res.ok) throw new Error('Could not load world');
         const data = await res.json();
+        setIsOnline(true);
         setWorld(data.world);
         setActiveModal('none');
         setPhase('PLAYING');
@@ -110,7 +184,8 @@ export default function App() {
         showToast(`Entered world ${data.world.name}`, 'info');
         loadWorldList();
       } catch {
-        showToast('Failed to load world from server.', 'warn');
+        setIsOnline(false);
+        showToast('Oops... Please Connect Back to Your Internet to play very well.', 'warn');
       }
     },
     [loadWorldList, showToast],
@@ -185,7 +260,13 @@ export default function App() {
           worldLockPos: mutated.worldLockPos,
           smallLocks: mutated.smallLocks,
         }),
-      }).catch(() => {});
+      })
+        .then((res) => {
+          if (!res.ok) setIsOnline(false);
+        })
+        .catch(() => {
+          setIsOnline(false);
+        });
     }, 450);
   }, []);
 
@@ -321,7 +402,7 @@ export default function App() {
     );
   }
 
-  const isPausedOrModal = phase !== 'PLAYING' || activeModal !== 'none';
+  const isPausedOrModal = phase !== 'PLAYING' || activeModal !== 'none' || !isOnline;
 
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-[#141926] select-none">
@@ -571,6 +652,33 @@ export default function App() {
                 className="game-btn w-full h-10 rounded-[3px] font-bold cursor-pointer"
               >
                 Return to Portal
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {!isOnline && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
+          <div className="game-panel w-full max-w-md p-6 text-center space-y-4">
+            <h2 className="text-2xl sm:text-3xl font-bold text-rose-400">Connection Lost</h2>
+            <p className="text-base font-semibold text-[#fecaca]">
+              Oops... Please Connect Back to Your Internet to play very well.
+            </p>
+            <div className="flex flex-col gap-2.5">
+              <button
+                type="button"
+                disabled={retryingOnline}
+                onClick={handleRetryOnline}
+                className="w-full h-11 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 border-2 border-emerald-900 font-bold text-white cursor-pointer disabled:opacity-60"
+              >
+                {retryingOnline ? 'Retrying Connection...' : 'Retry Connection'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setPhase('TITLE_MENU')}
+                className="game-btn w-full h-10 rounded-[3px] font-bold cursor-pointer"
+              >
+                Return to Account Portal
               </button>
             </div>
           </div>
