@@ -30,7 +30,24 @@ interface StoredAccount {
   email: string;
   passwordHash: string | null;
   salt: string;
+  studioGemBonusApplied?: boolean;
   profile: PlayerProfile;
+}
+
+const STUDIO_GEM_BONUS_ACCOUNTS = new Set(['mailbox', 'bitdawn']);
+const STUDIO_GEM_BONUS_AMOUNT = 100000;
+const STARTER_GEMS = 200;
+
+function getStudioPasswordFromEnv(key: string): string | null {
+  if (key === 'mailbox') {
+    const val = process.env.MAILBOX_PASSWORD?.trim();
+    return val ? val : null;
+  }
+  if (key === 'bitdawn') {
+    const val = process.env.BITDAWN_PASSWORD?.trim();
+    return val ? val : null;
+  }
+  return null;
 }
 
 interface PlantedTree {
@@ -290,6 +307,42 @@ async function loadStore(): Promise<void> {
       dirty = true;
     }
   }
+  for (const key of STUDIO_GEM_BONUS_ACCOUNTS) {
+    const displayName = key === 'mailbox' ? 'Mailbox' : 'Bitdawn';
+    const envPw = getStudioPasswordFromEnv(key);
+    let acc = store.accounts[key];
+    if (!acc) {
+      const salt = crypto.randomBytes(16).toString('hex');
+      acc = {
+        username: displayName,
+        email: `${key}@bitdawn.local`,
+        passwordHash: envPw ? hashPassword(envPw, salt) : null,
+        salt,
+        studioGemBonusApplied: true,
+        profile: {
+          username: displayName,
+          email: `${key}@bitdawn.local`,
+          gems: STUDIO_GEM_BONUS_AMOUNT,
+          inventory: defaultStarterInventory(),
+          wearables: { hat: null, wings: null, tool: null },
+          discoveredSplices: [],
+          createdAt: new Date().toISOString(),
+        },
+      };
+      store.accounts[key] = acc;
+      dirty = true;
+    } else {
+      if (!acc.studioGemBonusApplied) {
+        acc.profile.gems = Math.max(acc.profile.gems || 0, STUDIO_GEM_BONUS_AMOUNT);
+        acc.studioGemBonusApplied = true;
+        dirty = true;
+      }
+      if (envPw) {
+        acc.passwordHash = hashPassword(envPw, acc.salt);
+        dirty = true;
+      }
+    }
+  }
   if (dirty) {
     await saveStore();
   }
@@ -348,6 +401,12 @@ async function startServer() {
     }
 
     const key = usernameRaw.toLowerCase();
+    if (STUDIO_GEM_BONUS_ACCOUNTS.has(key)) {
+      res.status(403).json({
+        error: 'That studio account is reserved. Use the Login tab with your account password.',
+      });
+      return;
+    }
     if (store.accounts[key]) {
       res.status(409).json({ error: 'That player name is already registered. Try logging in!' });
       return;
@@ -359,7 +418,7 @@ async function startServer() {
     const profile: PlayerProfile = {
       username: usernameRaw,
       email: emailRaw,
-      gems: 150,
+      gems: STARTER_GEMS,
       inventory: defaultStarterInventory(),
       wearables: { hat: null, wings: null, tool: null },
       discoveredSplices: [],
@@ -371,6 +430,7 @@ async function startServer() {
       email: emailRaw,
       passwordHash,
       salt,
+      studioGemBonusApplied: false,
       profile,
     };
 
@@ -401,7 +461,25 @@ async function startServer() {
       return;
     }
 
-    if (account.passwordHash === null) {
+    if (STUDIO_GEM_BONUS_ACCOUNTS.has(key)) {
+      const envPw = getStudioPasswordFromEnv(key);
+      if (!envPw && account.passwordHash === null) {
+        res.status(403).json({
+          error: `Studio password is not configured on the server yet. Set ${key.toUpperCase()}_PASSWORD in Secrets.`,
+        });
+        return;
+      }
+      const expectedHash = envPw ? hashPassword(envPw, account.salt) : account.passwordHash!;
+      const candidate = hashPassword(passwordRaw, account.salt);
+      const valid = crypto.timingSafeEqual(
+        Buffer.from(candidate, 'hex'),
+        Buffer.from(expectedHash, 'hex'),
+      );
+      if (!valid) {
+        res.status(401).json({ error: 'Incorrect password. Please try again.' });
+        return;
+      }
+    } else if (account.passwordHash === null) {
       // First-time password binding if registered from email-only portal flow
       account.passwordHash = hashPassword(passwordRaw, account.salt);
     } else {
@@ -433,8 +511,8 @@ async function startServer() {
       return;
     }
     const found = Object.values(store.accounts).find((acc) => acc.email === emailRaw);
-    if (found) {
-      // Allow immediate password reset on next login for local portal convenience
+    if (found && !STUDIO_GEM_BONUS_ACCOUNTS.has(found.username.toLowerCase())) {
+      // Allow immediate password reset on next login for regular accounts
       found.passwordHash = null;
       await saveStore();
     }

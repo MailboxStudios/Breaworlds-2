@@ -13,7 +13,7 @@ function createGuestProfile(): PlayerProfile {
   return {
     username: 'GuestBuilder',
     email: '',
-    gems: 150,
+    gems: 200,
     inventory: {
       fist: 1,
       dirt_block: 24,
@@ -96,12 +96,32 @@ export default function App() {
       const res = await fetch('/api/health', { cache: 'no-store' });
       if (!res.ok) throw new Error('Offline');
       setIsOnline(true);
-      return true;
+    return true;
     } catch {
       setIsOnline(false);
       return false;
     }
   }, []);
+
+  useEffect(() => {
+    if (!authToken) return;
+    fetch('/api/player', {
+      headers: { Authorization: `Bearer ${authToken}` },
+      cache: 'no-store',
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.player) {
+          setPlayer(data.player);
+          try {
+            localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ token: authToken, player: data.player }));
+          } catch {
+            // ignore
+          }
+        }
+      })
+      .catch(() => {});
+  }, [authToken]);
 
   const handleRetryOnline = useCallback(async () => {
     setRetryingOnline(true);
