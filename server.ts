@@ -553,12 +553,59 @@ async function startServer() {
     res.json({ player: account.profile });
   });
 
+  interface LivePlayer {
+    id: string;
+    username: string;
+    x: number;
+    y: number;
+    facing: 1 | -1;
+    wearables: {
+      hat: string | null;
+      wings: string | null;
+      tool: string | null;
+    };
+    lastSeen: number;
+  }
+
+  const worldSubscribers = new Map<string, Set<{ clientId: string; res: express.Response }>>();
+  const worldPlayers = new Map<string, Map<string, LivePlayer>>();
+
+  const pruneAndGetPlayers = (worldName: string): LivePlayer[] => {
+    const map = worldPlayers.get(worldName);
+    if (!map) return [];
+    const cutoff = Date.now() - 12000;
+    for (const [id, p] of map.entries()) {
+      if (p.lastSeen < cutoff) map.delete(id);
+    }
+    return Array.from(map.values());
+  };
+
+  const broadcastWorldEvent = (
+    worldName: string,
+    eventName: string,
+    payload: unknown,
+    excludeClientId?: string,
+  ) => {
+    const subs = worldSubscribers.get(worldName);
+    if (!subs || subs.size === 0) return;
+    const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const sub of subs) {
+      if (excludeClientId && sub.clientId === excludeClientId) continue;
+      try {
+        sub.res.write(frame);
+      } catch {
+        subs.delete(sub);
+      }
+    }
+  };
+
   app.get('/api/worlds', (_req, res) => {
     const list = Object.values(store.worlds).map((w) => ({
       name: w.name,
       theme: w.theme,
       owner: w.owner,
       locked: Boolean(w.worldLockPos),
+      onlineCount: pruneAndGetPlayers(w.name).length,
       updatedAt: w.updatedAt,
     }));
     res.json({ worlds: list });
@@ -571,7 +618,84 @@ async function startServer() {
       store.worlds[clean] = createInitialWorld(clean);
       await saveStore();
     }
-    res.json({ world: store.worlds[clean] });
+    res.json({
+      world: store.worlds[clean],
+      players: pruneAndGetPlayers(clean),
+    });
+  });
+
+  app.get('/api/worlds/:name/stream', (req, res) => {
+    const raw = req.params.name || 'START';
+    const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
+    const clientId = typeof req.query.clientId === 'string' ? req.query.clientId.slice(0, 64) : '';
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    if (!worldSubscribers.has(clean)) {
+      worldSubscribers.set(clean, new Set());
+    }
+    const sub = { clientId, res };
+    worldSubscribers.get(clean)!.add(sub);
+
+    res.write(`event: players\ndata: ${JSON.stringify({ players: pruneAndGetPlayers(clean) })}\n\n`);
+
+    const keepAlive = setInterval(() => {
+      try {
+        res.write(':ping\n\n');
+      } catch {
+        clearInterval(keepAlive);
+      }
+    }, 15000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      worldSubscribers.get(clean)?.delete(sub);
+      if (clientId && worldPlayers.get(clean)?.delete(clientId)) {
+        broadcastWorldEvent(clean, 'players', { players: pruneAndGetPlayers(clean) });
+      }
+    });
+  });
+
+  app.post('/api/worlds/:name/presence', (req, res) => {
+    const raw = req.params.name || 'START';
+    const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
+    const clientId = typeof req.body?.clientId === 'string' ? req.body.clientId.slice(0, 64) : '';
+    const username = typeof req.body?.username === 'string' ? req.body.username.slice(0, 24) : 'Player';
+    const x = typeof req.body?.x === 'number' && Number.isFinite(req.body.x) ? req.body.x : 0;
+    const y = typeof req.body?.y === 'number' && Number.isFinite(req.body.y) ? req.body.y : 0;
+    const facing: 1 | -1 = req.body?.facing === -1 ? -1 : 1;
+    const wearables =
+      req.body?.wearables && typeof req.body.wearables === 'object'
+        ? {
+            hat: typeof req.body.wearables.hat === 'string' ? req.body.wearables.hat : null,
+            wings: typeof req.body.wearables.wings === 'string' ? req.body.wearables.wings : null,
+            tool: typeof req.body.wearables.tool === 'string' ? req.body.wearables.tool : null,
+          }
+        : { hat: null, wings: null, tool: null };
+
+    if (!clientId) {
+      res.status(400).json({ error: 'Missing clientId' });
+      return;
+    }
+
+    if (!worldPlayers.has(clean)) {
+      worldPlayers.set(clean, new Map());
+    }
+    worldPlayers.get(clean)!.set(clientId, {
+      id: clientId,
+      username,
+      x,
+      y,
+      facing,
+      wearables,
+      lastSeen: Date.now(),
+    });
+
+    broadcastWorldEvent(clean, 'players', { players: pruneAndGetPlayers(clean) }, clientId);
+    res.json({ ok: true });
   });
 
   app.put('/api/worlds/:name', async (req, res) => {
@@ -579,6 +703,7 @@ async function startServer() {
     const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
     const existing = store.worlds[clean] || createInitialWorld(clean);
     const body = req.body;
+    const senderClientId = typeof body?.clientId === 'string' ? body.clientId : undefined;
 
     if (Array.isArray(body?.tiles) && body.tiles.length === WORLD_WIDTH * WORLD_HEIGHT) {
       existing.tiles = body.tiles;
@@ -601,6 +726,7 @@ async function startServer() {
     existing.updatedAt = new Date().toISOString();
     store.worlds[clean] = existing;
     await saveStore();
+    broadcastWorldEvent(clean, 'world_update', { world: existing }, senderClientId);
     res.json({ world: existing });
   });
 

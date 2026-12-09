@@ -3,6 +3,7 @@ set -e
 
 echo "============================================"
 echo "  BREA WORLDS 2 - Bitdawn Studios"
+echo "  Web Portal: https://breaworlds.ai.studio"
 echo "============================================"
 echo ""
 
@@ -12,15 +13,17 @@ if ! command -v node >/dev/null 2>&1; then
 fi
 
 if [ ! -d "node_modules" ]; then
-  echo "Installing Breaworlds 2 dependencies..."
+  echo "Installing Breaworlds 2 Node.js dependencies..."
   npm install
 fi
 
-echo "Starting Breaworlds 2 server on http://localhost:3000 ..."
+export APP_URL="https://breaworlds.ai.studio"
+echo "Opening Breaworlds 2 in your browser at https://breaworlds.ai.studio ..."
 if command -v open >/dev/null 2>&1; then
-  (sleep 2 && open "http://localhost:3000") &
+  open "https://breaworlds.ai.studio" || true
 elif command -v xdg-open >/dev/null 2>&1; then
-  (sleep 2 && xdg-open "http://localhost:3000") &
+  xdg-open "https://breaworlds.ai.studio" || true
 fi
 
+echo "Starting local Node.js server on http://localhost:3000 ..."
 npm run dev

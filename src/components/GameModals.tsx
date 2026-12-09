@@ -74,8 +74,8 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                 >
                   <div>
                     <div className="text-base font-bold text-white">{w.name}</div>
-                    <div className="text-xs text-slate-300 font-sans">
-                      {w.theme} · {w.owner ? `Locked by ${w.owner}` : 'Open to claim'}
+                    <div className="text-xs text-slate-300 font-sans tabular-nums">
+                      {w.theme} · {w.owner ? `Locked by ${w.owner}` : 'Open to claim'} · {w.onlineCount || 0} online
                     </div>
                   </div>
                   <span className="text-xs font-semibold text-[#f3e6b3] whitespace-nowrap">

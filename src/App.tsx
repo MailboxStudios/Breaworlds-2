@@ -4,7 +4,7 @@ import { GameCanvas } from './components/GameCanvas';
 import { PauseModal, ShopModal, SpliceModal, WorldModal } from './components/GameModals';
 import { ITEMS, SHOP_PRODUCTS } from './game/items';
 import { gameAudio } from './game/audio';
-import { GamePhase, PlayerProfile, WorldData, WorldSummary } from './game/types';
+import { GamePhase, PlayerProfile, RemotePlayerState, WorldData, WorldSummary } from './game/types';
 
 const GUEST_STORAGE_KEY = 'breaworlds2_guest_profile_v1';
 const AUTH_STORAGE_KEY = 'breaworlds2_auth_session_v1';
@@ -67,6 +67,7 @@ export default function App() {
 
   const [world, setWorld] = useState<WorldData | null>(null);
   const [worldList, setWorldList] = useState<WorldSummary[]>([]);
+  const [remotePlayers, setRemotePlayers] = useState<RemotePlayerState[]>([]);
   const [selectedItemId, setSelectedItemId] = useState<string>('fist');
   const [hp, setHp] = useState<number>(3);
   const [respawnCounter, setRespawnCounter] = useState<number>(0);
@@ -77,6 +78,12 @@ export default function App() {
   const [retryingOnline, setRetryingOnline] = useState<boolean>(false);
   const [toast, setToast] = useState<{ msg: string; tone: 'info' | 'warn' | 'good' } | null>(null);
 
+  const clientIdRef = useRef<string>(
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `bw_${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`,
+  );
+  const missedHeartbeatsRef = useRef<number>(0);
   const toastTimerRef = useRef<number | null>(null);
   const worldSaveTimerRef = useRef<number | null>(null);
   const profileSyncTimerRef = useRef<number | null>(null);
@@ -92,14 +99,19 @@ export default function App() {
       setIsOnline(false);
       return false;
     }
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 4500);
     try {
-      const res = await fetch('/api/health', { cache: 'no-store' });
+      const res = await fetch('/api/health', { cache: 'no-store', signal: ctrl.signal });
       if (!res.ok) throw new Error('Offline');
+      missedHeartbeatsRef.current = 0;
       setIsOnline(true);
-    return true;
+      return true;
     } catch {
       setIsOnline(false);
       return false;
+    } finally {
+      window.clearTimeout(timer);
     }
   }, []);
 
@@ -142,6 +154,7 @@ export default function App() {
       verifyOnline();
     };
     const onOffline = () => {
+      missedHeartbeatsRef.current = 2;
       setIsOnline(false);
     };
     window.addEventListener('online', onOnline);
@@ -150,11 +163,25 @@ export default function App() {
     const heartbeat = window.setInterval(() => {
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         setIsOnline(false);
-      } else {
-        fetch('/api/health', { cache: 'no-store' })
-          .then((r) => setIsOnline(r.ok))
-          .catch(() => setIsOnline(false));
+        return;
       }
+      const ctrl = new AbortController();
+      const timer = window.setTimeout(() => ctrl.abort(), 4500);
+      fetch('/api/health', { cache: 'no-store', signal: ctrl.signal })
+        .then((r) => {
+          if (r.ok) {
+            missedHeartbeatsRef.current = 0;
+            setIsOnline(true);
+          } else {
+            missedHeartbeatsRef.current += 1;
+            if (missedHeartbeatsRef.current >= 2) setIsOnline(false);
+          }
+        })
+        .catch(() => {
+          missedHeartbeatsRef.current += 1;
+          if (missedHeartbeatsRef.current >= 2) setIsOnline(false);
+        })
+        .finally(() => window.clearTimeout(timer));
     }, 10000);
 
     return () => {
@@ -175,6 +202,7 @@ export default function App() {
       const data = await res.json();
       if (Array.isArray(data.worlds)) {
         setWorldList(data.worlds);
+        missedHeartbeatsRef.current = 0;
         setIsOnline(true);
       }
     } catch {
@@ -196,8 +224,14 @@ export default function App() {
         });
         if (!res.ok) throw new Error('Could not load world');
         const data = await res.json();
+        missedHeartbeatsRef.current = 0;
         setIsOnline(true);
         setWorld(data.world);
+        setRemotePlayers(
+          Array.isArray(data.players)
+            ? data.players.filter((p: RemotePlayerState) => p.id !== clientIdRef.current)
+            : [],
+        );
         setActiveModal('none');
         setPhase('PLAYING');
         gameAudio.playPortal();
@@ -265,6 +299,65 @@ export default function App() {
     [authToken],
   );
 
+  useEffect(() => {
+    if (phase === 'TITLE_MENU' || !world?.name || !isOnline) {
+      if (phase === 'TITLE_MENU') setRemotePlayers([]);
+      return;
+    }
+    const worldName = world.name;
+    const streamUrl = `/api/worlds/${encodeURIComponent(worldName)}/stream?clientId=${encodeURIComponent(clientIdRef.current)}`;
+    const es = new EventSource(streamUrl);
+
+    es.addEventListener('players', (ev) => {
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data);
+        if (Array.isArray(parsed.players)) {
+          setRemotePlayers(
+            parsed.players.filter((p: RemotePlayerState) => p.id !== clientIdRef.current),
+          );
+        }
+      } catch {
+        // ignore malformed frame
+      }
+    });
+
+    es.addEventListener('world_update', (ev) => {
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data);
+        if (parsed?.world && parsed.world.name === worldName) {
+          setWorld(parsed.world);
+        }
+      } catch {
+        // ignore malformed frame
+      }
+    });
+
+    return () => {
+      es.close();
+    };
+  }, [phase, world?.name, isOnline]);
+
+  const handlePositionBroadcast = useCallback(
+    (x: number, y: number, facing: 1 | -1) => {
+      if (!world?.name || !isOnline) return;
+      fetch(`/api/worlds/${encodeURIComponent(world.name)}/presence`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clientId: clientIdRef.current,
+          username: player.username,
+          x,
+          y,
+          facing,
+          wearables: player.wearables,
+        }),
+      }).catch(() => {
+        // Presence updates are best-effort; heartbeat manages offline state
+      });
+    },
+    [world?.name, isOnline, player.username, player.wearables],
+  );
+
   const handleWorldMutated = useCallback((mutated: WorldData) => {
     setWorld(mutated);
     if (worldSaveTimerRef.current) window.clearTimeout(worldSaveTimerRef.current);
@@ -273,6 +366,7 @@ export default function App() {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          clientId: clientIdRef.current,
           tiles: mutated.tiles,
           bgTiles: mutated.bgTiles,
           trees: mutated.trees,
@@ -432,6 +526,8 @@ export default function App() {
         player={player}
         selectedItemId={selectedItemId}
         paused={isPausedOrModal}
+        remotePlayers={remotePlayers}
+        onPositionBroadcast={handlePositionBroadcast}
         onUpdateProfile={handleUpdateProfile}
         onWorldMutated={handleWorldMutated}
         onToast={showToast}
@@ -454,6 +550,12 @@ export default function App() {
               </span>
               <span className="text-xs font-sans text-slate-300">
                 {world.owner ? `Locked: ${world.owner}` : 'Open World'}
+              </span>
+              <span className="text-slate-500" aria-hidden="true">
+                ·
+              </span>
+              <span className="text-xs font-mono tabular-nums text-emerald-300">
+                {remotePlayers.length + 1} online
               </span>
             </div>
 

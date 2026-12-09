@@ -29,7 +29,22 @@ export interface WorldSummary {
   theme: 'winter' | 'meadow' | 'cavern' | 'sky';
   owner: string | null;
   locked: boolean;
+  onlineCount?: number;
   updatedAt: string;
+}
+
+export interface RemotePlayerState {
+  id: string;
+  username: string;
+  x: number;
+  y: number;
+  facing: 1 | -1;
+  wearables: {
+    hat: string | null;
+    wings: string | null;
+    tool: string | null;
+  };
+  lastSeen: number;
 }
 
 export interface PlayerProfile {

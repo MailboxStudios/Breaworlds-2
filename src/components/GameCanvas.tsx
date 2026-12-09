@@ -1,13 +1,15 @@
 import React, { useEffect, useRef } from 'react';
 import { findSpliceRecipe, ITEMS } from '../game/items';
 import { gameAudio } from '../game/audio';
-import { PlayerProfile, WorldData } from '../game/types';
+import { PlayerProfile, RemotePlayerState, WorldData } from '../game/types';
 
 interface GameCanvasProps {
   world: WorldData;
   player: PlayerProfile;
   selectedItemId: string;
   paused: boolean;
+  remotePlayers?: RemotePlayerState[];
+  onPositionBroadcast?: (x: number, y: number, facing: 1 | -1) => void;
   onUpdateProfile: (updater: (prev: PlayerProfile) => PlayerProfile) => void;
   onWorldMutated: (world: WorldData) => void;
   onToast: (msg: string, tone?: 'info' | 'warn' | 'good') => void;
@@ -59,6 +61,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   player,
   selectedItemId,
   paused,
+  remotePlayers = [],
+  onPositionBroadcast,
   onUpdateProfile,
   onWorldMutated,
   onToast,
@@ -73,6 +77,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   const playerRef = useRef<PlayerProfile>(player);
   const selectedItemRef = useRef<string>(selectedItemId);
   const pausedRef = useRef<boolean>(paused);
+  const remotePlayersRef = useRef<RemotePlayerState[]>(remotePlayers);
+  const onPositionBroadcastRef = useRef(onPositionBroadcast);
 
   useEffect(() => {
     worldRef.current = world;
@@ -89,6 +95,14 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   useEffect(() => {
     pausedRef.current = paused;
   }, [paused]);
+
+  useEffect(() => {
+    remotePlayersRef.current = remotePlayers;
+  }, [remotePlayers]);
+
+  useEffect(() => {
+    onPositionBroadcastRef.current = onPositionBroadcast;
+  }, [onPositionBroadcast]);
 
   // Physics & simulation state stored purely in a ref
   const simRef = useRef({
@@ -163,8 +177,17 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     const container = containerRef.current;
     if (!canvas || !container) return;
 
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
     if (!ctx) return;
+
+    let cachedSkyGrad: CanvasGradient | null = null;
+    let cachedSkyTheme = '';
+    let cachedSkyHeight = 0;
+    const remoteLerp = new Map<string, { x: number; y: number }>();
+    let lastPresenceSentAt = 0;
+    let lastSentX = -999;
+    let lastSentY = -999;
+    let lastSentFacing: 1 | -1 = 1;
 
     const heldKeys = new Set<string>();
     let jumpJustPressed = false;
@@ -220,10 +243,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
     const resize = () => {
       const rect = container.getBoundingClientRect();
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
       canvas.width = Math.max(320, Math.floor(rect.width * dpr));
       canvas.height = Math.max(240, Math.floor(rect.height * dpr));
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      cachedSkyGrad = null;
     };
 
     resize();
@@ -841,6 +865,21 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               f.x = Math.random() * viewW;
             }
           }
+          // Broadcast online presence smoothly (~120ms when moving, ~1800ms idle)
+          if (onPositionBroadcastRef.current) {
+            const moved =
+              Math.abs(s.px - lastSentX) > 2 ||
+              Math.abs(s.py - lastSentY) > 2 ||
+              s.facing !== lastSentFacing;
+            const interval = moved ? 120 : 1800;
+            if (now - lastPresenceSentAt >= interval) {
+              lastPresenceSentAt = now;
+              lastSentX = s.px;
+              lastSentY = s.py;
+              lastSentFacing = s.facing;
+              onPositionBroadcastRef.current(Math.round(s.px), Math.round(s.py), s.facing);
+            }
+          }
         }
       }
 
@@ -866,26 +905,31 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
       // ================= RENDER =================
       ctx.save();
-      // Sky background per theme
-      const skyGrad = ctx.createLinearGradient(0, 0, 0, viewH);
-      if (w.theme === 'winter') {
-        skyGrad.addColorStop(0, '#131d36');
-        skyGrad.addColorStop(0.55, '#274372');
-        skyGrad.addColorStop(1, '#5882b0');
-      } else if (w.theme === 'cavern') {
-        skyGrad.addColorStop(0, '#191423');
-        skyGrad.addColorStop(0.6, '#2b223d');
-        skyGrad.addColorStop(1, '#473659');
-      } else if (w.theme === 'sky') {
-        skyGrad.addColorStop(0, '#1e3a8a');
-        skyGrad.addColorStop(0.6, '#3b82f6');
-        skyGrad.addColorStop(1, '#93c5fd');
-      } else {
-        skyGrad.addColorStop(0, '#1e40af');
-        skyGrad.addColorStop(0.55, '#38bdf8');
-        skyGrad.addColorStop(1, '#bae6fd');
+      // Cached sky gradient per theme + height
+      if (!cachedSkyGrad || cachedSkyTheme !== w.theme || cachedSkyHeight !== viewH) {
+        const g = ctx.createLinearGradient(0, 0, 0, viewH);
+        if (w.theme === 'winter') {
+          g.addColorStop(0, '#131d36');
+          g.addColorStop(0.55, '#274372');
+          g.addColorStop(1, '#5882b0');
+        } else if (w.theme === 'cavern') {
+          g.addColorStop(0, '#191423');
+          g.addColorStop(0.6, '#2b223d');
+          g.addColorStop(1, '#473659');
+        } else if (w.theme === 'sky') {
+          g.addColorStop(0, '#1e3a8a');
+          g.addColorStop(0.6, '#3b82f6');
+          g.addColorStop(1, '#93c5fd');
+        } else {
+          g.addColorStop(0, '#1e40af');
+          g.addColorStop(0.55, '#38bdf8');
+          g.addColorStop(1, '#bae6fd');
+        }
+        cachedSkyGrad = g;
+        cachedSkyTheme = w.theme;
+        cachedSkyHeight = viewH;
       }
-      ctx.fillStyle = skyGrad;
+      ctx.fillStyle = cachedSkyGrad;
       ctx.fillRect(0, 0, viewW, viewH);
 
       // Parallax mountains
@@ -900,14 +944,13 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       ctx.closePath();
       ctx.fill();
 
-      // Ambient snowfall in winter/sky
+      // Fast rectangle snowfall in winter/sky
       if (w.theme === 'winter' || w.theme === 'sky') {
         ctx.fillStyle = 'rgba(255, 255, 255, 0.65)';
         for (let i = 0; i < s.flakes.length; i++) {
           const f = s.flakes[i];
-          ctx.beginPath();
-          ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
-          ctx.fill();
+          const sz = f.r * 1.7;
+          ctx.fillRect(f.x, f.y, sz, sz);
         }
       }
 
@@ -1169,6 +1212,89 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         ctx.strokeStyle = canSpliceHere ? '#facc15' : 'rgba(255, 255, 255, 0.78)';
         ctx.lineWidth = canSpliceHere ? 3 : 2;
         ctx.strokeRect(hoverTx * TILE_SIZE + 1, hoverTy * TILE_SIZE + 1, TILE_SIZE - 2, TILE_SIZE - 2);
+      }
+
+      // Draw Remote Online Players with smooth interpolation
+      const activeRemoteIds = new Set<string>();
+      for (const rp of remotePlayersRef.current) {
+        activeRemoteIds.add(rp.id);
+        const cur = remoteLerp.get(rp.id) || { x: rp.x, y: rp.y };
+        cur.x += (rp.x - cur.x) * Math.min(1, dt * 14);
+        cur.y += (rp.y - cur.y) * Math.min(1, dt * 14);
+        remoteLerp.set(rp.id, cur);
+
+        ctx.save();
+        ctx.translate(cur.x + s.w / 2, cur.y + s.h);
+
+        if (rp.wearables.wings === 'frost_wings') {
+          const flap = Math.sin(nowPerf * 0.012) * 4;
+          ctx.fillStyle = '#93c5fd';
+          ctx.strokeStyle = '#1e3a8a';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(-rp.facing * 4, -22);
+          ctx.lineTo(-rp.facing * 20, -32 + flap);
+          ctx.lineTo(-rp.facing * 16, -14 + flap * 0.5);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        }
+
+        ctx.fillStyle = '#334155';
+        ctx.fillRect(-8, -9, 6, 9);
+        ctx.fillRect(2, -9, 6, 9);
+
+        ctx.fillStyle = '#10b981';
+        ctx.fillRect(-9, -22, 18, 14);
+        ctx.strokeStyle = '#0f172a';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(-9, -22, 18, 14);
+
+        ctx.fillStyle = '#fbd3b6';
+        ctx.fillRect(-9, -34, 18, 13);
+        ctx.strokeRect(-9, -34, 18, 13);
+
+        const rEyeOffset = rp.facing * 3;
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(-3 + rEyeOffset, -30, 3, 4);
+        ctx.fillRect(3 + rEyeOffset, -30, 3, 4);
+
+        if (rp.wearables.hat === 'winter_crown') {
+          ctx.fillStyle = '#38bdf8';
+          ctx.beginPath();
+          ctx.moveTo(-9, -34);
+          ctx.lineTo(-9, -42);
+          ctx.lineTo(-3, -37);
+          ctx.lineTo(0, -44);
+          ctx.lineTo(3, -37);
+          ctx.lineTo(9, -42);
+          ctx.lineTo(9, -34);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        }
+
+        ctx.fillStyle = '#fbd3b6';
+        ctx.fillRect(rp.facing * 6, -20, 7, 6);
+        ctx.strokeRect(rp.facing * 6, -20, 7, 6);
+
+        if (rp.wearables.tool === 'golden_pickaxe') {
+          ctx.fillStyle = '#78350f';
+          ctx.fillRect(rp.facing * 10, -27, 3, 14);
+          ctx.fillStyle = '#facc15';
+          ctx.fillRect(rp.facing * 7, -29, 10, 4);
+        }
+        ctx.restore();
+
+        ctx.font = '600 12px Fredoka, Inter, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.65)';
+        ctx.fillText(rp.username, cur.x + s.w / 2 + 1, cur.y - 12);
+        ctx.fillStyle = w.owner === rp.username ? '#fde047' : '#a7f3d0';
+        ctx.fillText(rp.username, cur.x + s.w / 2, cur.y - 13);
+      }
+      for (const id of remoteLerp.keys()) {
+        if (!activeRemoteIds.has(id)) remoteLerp.delete(id);
       }
 
       // Draw Player Character
