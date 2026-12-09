@@ -1,0 +1,6 @@
+{
+  "name": "Breaworlds 2",
+  "description": "Breaworlds 2 by Bitdawn Studios — 2D sandbox world-building game with seed splicing, world locks, gems, and account portal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

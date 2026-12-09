@@ -1,0 +1,140 @@
+@import "tailwindcss";
+
+:root {
+  --font-game: 'Fredoka', 'Inter', sans-serif;
+  --font-sans: 'Inter', sans-serif;
+  --font-mono: 'JetBrains Mono', monospace;
+  --panel-bg: rgba(24, 24, 29, 0.92);
+  --panel-border: #3d3e47;
+  --input-bg: #14151a;
+  --btn-slate: #2d3e52;
+  --btn-slate-hover: #384d66;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  min-height: 100%;
+  font-family: var(--font-game);
+  background-color: #1c202b;
+  color: #ffffff;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.server-banner {
+  background: rgba(34, 43, 58, 0.94);
+  border: 2px solid #485468;
+  box-shadow: inset 0 0 0 1px #19202c, 0 4px 12px rgba(0, 0, 0, 0.45);
+}
+
+.game-tab {
+  background: rgba(26, 27, 33, 0.94);
+  border: 2px solid #3f414b;
+  border-bottom: 0;
+  color: #e2e4ea;
+  position: relative;
+  top: 2px;
+  z-index: 1;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.game-tab:hover {
+  background: #262831;
+  color: #ffffff;
+}
+
+.game-tab.active {
+  background: rgba(36, 38, 46, 0.99);
+  border-color: #6b7285;
+  color: #ffffff;
+  z-index: 3;
+  box-shadow: 0 -2px 8px rgba(0, 0, 0, 0.38);
+}
+
+.game-panel {
+  background: var(--panel-bg);
+  border: 2px solid var(--panel-border);
+  box-shadow: inset 0 0 0 1px rgba(15, 16, 20, 0.9), 0 10px 28px rgba(0, 0, 0, 0.56);
+}
+
+.game-input {
+  background: var(--input-bg);
+  border: 2px solid #1e2028;
+  color: #e5e7eb;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.game-input::placeholder {
+  color: #9ca3af;
+  font-weight: 600;
+}
+
+.game-input:focus {
+  outline: 0;
+  border-color: #4f6b8c;
+  box-shadow: 0 0 0 2px rgba(79, 107, 140, 0.25);
+}
+
+.game-btn {
+  background: var(--btn-slate);
+  border: 2px solid #161e29;
+  box-shadow: inset 0 1px rgba(255, 255, 255, 0.12);
+  color: #f3f4f6;
+  transition: background-color 140ms ease, transform 100ms ease;
+}
+
+.game-btn:hover:not(:disabled) {
+  background: var(--btn-slate-hover);
+}
+
+.game-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.game-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.pixel-shadow {
+  text-shadow: 1px 2px rgba(0, 0, 0, 0.82);
+}
+
+.tab-animate {
+  animation: fadeSlide 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes fadeSlide {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.music-credit {
+  font: 9px/11px var(--font-sans);
+  letter-spacing: 0.5px;
+  color: #9ca3af;
+  text-align: right;
+  margin-top: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tab-animate {
+    animation: none;
+  }
+}

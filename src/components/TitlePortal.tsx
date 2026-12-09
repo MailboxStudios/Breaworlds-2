@@ -1,0 +1,535 @@
+import React, { useEffect, useState } from 'react';
+import { BreaworldsLogo } from './BreaworldsLogo';
+import { gameAudio } from '../game/audio';
+import { PlayerProfile } from '../game/types';
+
+type PortalTab = 'login' | 'register' | 'recover' | 'community';
+
+interface TitlePortalProps {
+  onStartGame: (player: PlayerProfile | null, token: string | null, startWorld?: string) => void;
+  existingPlayer: PlayerProfile | null;
+  existingToken: string | null;
+}
+
+const BACKDROP_URL = '/src/assets/images/breaworlds_winter_backdrop_1796833436418.jpg';
+
+const TAB_COPY: Record<PortalTab, { title: string; body: string; status: string }> = {
+  register: {
+    title: 'Create Account',
+    body: 'Start your Breaworlds 2 journey. Choose a name and email.',
+    status: 'Create your Breaworlds 2 account.',
+  },
+  login: {
+    title: 'Welcome Back',
+    body: 'Log in with your name and password.',
+    status: 'Log in to your Breaworlds 2 account.',
+  },
+  recover: {
+    title: 'Account Recovery',
+    body: 'Request account recovery using your registered email.',
+    status: 'Recover your account securely.',
+  },
+  community: {
+    title: 'Breaworlds Discord',
+    body: 'Join the Breaworlds Discord community server at discord.gg/breaworlds.',
+    status: 'Join the Breaworlds Discord server.',
+  },
+};
+
+export const TitlePortal: React.FC<TitlePortalProps> = ({
+  onStartGame,
+  existingPlayer,
+  existingToken,
+}) => {
+  const [activeTab, setActiveTab] = useState<PortalTab>(existingPlayer ? 'login' : 'register');
+  const [bannerStatus, setBannerStatus] = useState('Welcome to the Breaworlds 2 account portal.');
+  const [connStatus, setConnStatus] = useState<'checking' | 'online' | 'offline' | 'authenticated'>(
+    existingPlayer ? 'authenticated' : 'checking',
+  );
+  const [soundEnabled, setSoundEnabled] = useState(gameAudio.isEnabled());
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState<{ message: string; type: 'error' | 'success' | 'info' } | null>(
+    null,
+  );
+
+  // Form states
+  const [regUsername, setRegUsername] = useState('');
+  const [regEmail, setRegEmail] = useState('');
+  const [loginUsername, setLoginUsername] = useState(existingPlayer?.username || '');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [recoverEmail, setRecoverEmail] = useState('');
+
+  // Authenticated state inside portal
+  const [authPlayer, setAuthPlayer] = useState<PlayerProfile | null>(existingPlayer);
+  const [authToken, setAuthToken] = useState<string | null>(existingToken);
+  const [backdropFailed, setBackdropFailed] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/health', { credentials: 'same-origin' })
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Offline'))))
+      .then((data) => {
+        if (cancelled) return;
+        if (existingPlayer) {
+          setConnStatus('authenticated');
+        } else {
+          setConnStatus(data.status === 'online' ? 'online' : 'offline');
+        }
+      })
+      .catch(() => {
+        if (!cancelled && !existingPlayer) setConnStatus('offline');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [existingPlayer]);
+
+  // Enter key shortcut to launch game immediately when authenticated or from portal
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Enter' && document.activeElement?.tagName !== 'INPUT' && document.activeElement?.tagName !== 'BUTTON') {
+        onStartGame(authPlayer, authToken, 'WINTER');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [authPlayer, authToken, onStartGame]);
+
+  const handleSelectTab = (tab: PortalTab) => {
+    setActiveTab(tab);
+    setBannerStatus(TAB_COPY[tab].status);
+    setFeedback(null);
+  };
+
+  const handleToggleSound = async () => {
+    const res = await gameAudio.toggleSound();
+    setSoundEnabled(res.enabled);
+    setBannerStatus(res.statusText);
+  };
+
+  const handleRegister = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const response = await fetch('/api/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: regUsername.trim(),
+          email: regEmail.trim(),
+        }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(result.error || 'Account service error.');
+      }
+      setAuthPlayer(result.player);
+      setAuthToken(result.accessToken);
+      setConnStatus('authenticated');
+      setFeedback({
+        message: result.message || 'Registration completed! Click Enter Breaworlds to play.',
+        type: 'success',
+      });
+      setBannerStatus(`Welcome, ${result.username}! Account ready.`);
+    } catch (err) {
+      setFeedback({
+        message: err instanceof Error ? err.message : 'Cannot reach the account server.',
+        type: 'error',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const response = await fetch('/api/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: loginUsername.trim(),
+          password: loginPassword,
+        }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(result.error || 'Login failed.');
+      }
+      if (!result.accessToken) {
+        throw new Error('The server did not return a login token.');
+      }
+      setAuthPlayer(result.player);
+      setAuthToken(result.accessToken);
+      setConnStatus('authenticated');
+      setLoginPassword('');
+      setFeedback({
+        message: `Welcome, ${result.username || 'player'}! Login successful.`,
+        type: 'success',
+      });
+      setBannerStatus('Account authenticated.');
+    } catch (err) {
+      setFeedback({
+        message: err instanceof Error ? err.message : 'Cannot reach the account server.',
+        type: 'error',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRecover = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const response = await fetch('/api/recover', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: recoverEmail.trim() }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(result.error || 'Recovery failed.');
+      }
+      setFeedback({
+        message: result.message || 'If an account exists, recovery instructions will be sent.',
+        type: 'success',
+      });
+      setBannerStatus('Recovery request processed.');
+    } catch (err) {
+      setFeedback({
+        message: err instanceof Error ? err.message : 'Cannot reach the account server.',
+        type: 'error',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCopyCommunity = async () => {
+    const inviteUrl = 'https://discord.gg/breaworlds';
+    try {
+      await navigator.clipboard.writeText(inviteUrl);
+      setFeedback({ message: `Copied Discord invite (${inviteUrl}) to clipboard.`, type: 'info' });
+    } catch {
+      setFeedback({ message: `Discord server invite: ${inviteUrl}`, type: 'info' });
+    }
+  };
+
+  const connLabel =
+    connStatus === 'authenticated'
+      ? `Account service: authenticated (${authPlayer?.username || 'Player'})`
+      : connStatus === 'online'
+      ? 'Account service: online'
+      : connStatus === 'offline'
+      ? 'Account service: offline'
+      : 'Account service: checking...';
+
+  return (
+    <div className="relative flex flex-col justify-between min-h-screen w-full overflow-x-hidden select-none">
+      {/* Winter Key-Art Backdrop */}
+      {!backdropFailed ? (
+        <img
+          src={BACKDROP_URL}
+          alt="Breaworlds 2 Winter Landscape"
+          referrerPolicy="no-referrer"
+          onError={() => setBackdropFailed(true)}
+          className="fixed inset-0 w-full h-full object-cover z-0 pointer-events-none"
+        />
+      ) : (
+        <div
+          className="fixed inset-0 z-0 pointer-events-none"
+          style={{
+            background:
+              'radial-gradient(circle at 70% 25%, #2b3f66 0%, #1b2438 55%, #111521 100%)',
+          }}
+        />
+      )}
+      <div className="fixed inset-0 bg-gradient-to-b from-[#0b101d]/45 via-[#0d1322]/30 to-[#090c14]/70 z-0 pointer-events-none" />
+
+      {/* Top Server Banner (copied from user's Google Site) */}
+      <header className="relative z-10 w-full px-1 pt-1 sm:px-2 sm:pt-1.5">
+        <div className="server-banner w-full max-w-[1440px] mx-auto min-h-20 sm:h-24 flex flex-col justify-between px-3.5 py-2">
+          <div className="flex items-center justify-between text-xs text-slate-400/80">
+            <span className="hidden sm:inline tracking-wide">UNRELEASED VERSION</span>
+            <div className="ml-auto flex flex-col items-end">
+              <span className="font-mono text-[11px] text-emerald-300/85">ACCOUNT SERVICE</span>
+              <button
+                type="button"
+                onClick={handleToggleSound}
+                aria-pressed={soundEnabled}
+                className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-[3px] bg-[#1a2230] border border-[#485468] text-[#f3e6b3] text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer hover:bg-[#222d3f] transition-colors"
+              >
+                <span aria-hidden="true">{soundEnabled ? '🔊' : '🔇'}</span>
+                <span>{soundEnabled ? 'SOUND: ON' : 'SOUND: OFF'}</span>
+              </button>
+              <span className="music-credit">Made By Feat</span>
+            </div>
+          </div>
+          <p className="text-[#f3e6b3] text-sm sm:text-[17px] font-medium tracking-wide pixel-shadow truncate">
+            {bannerStatus}
+          </p>
+        </div>
+      </header>
+
+      {/* Main Centered Logo + 2-Column Portal */}
+      <main className="relative z-10 w-full max-w-[1060px] mx-auto px-4 my-auto py-4 flex flex-col items-center">
+        <div className="w-full flex justify-center md:justify-end mb-2.5 md:pr-4">
+          <BreaworldsLogo className="w-[270px] sm:w-[330px] h-auto drop-shadow-[0_4px_6px_rgba(0,0,0,0.55)]" />
+        </div>
+
+        <div className="w-full grid grid-cols-1 md:grid-cols-2 gap-5 items-end">
+          {/* Left Column: Account Tabs & Forms */}
+          <section className="w-full flex flex-col">
+            <div className="flex items-end space-x-1.5 pl-0.5" role="tablist" aria-label="Account tabs">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'login'}
+                onClick={() => handleSelectTab('login')}
+                className={`game-tab px-3.5 py-1.5 text-lg sm:text-[21px] font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
+                  activeTab === 'login' ? 'active' : ''
+                }`}
+              >
+                Login
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'register'}
+                onClick={() => handleSelectTab('register')}
+                className={`game-tab px-3.5 py-1.5 text-lg sm:text-[21px] font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
+                  activeTab === 'register' ? 'active' : ''
+                }`}
+              >
+                Register
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'recover'}
+                onClick={() => handleSelectTab('recover')}
+                className={`game-tab px-3.5 py-1.5 text-lg sm:text-[21px] font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
+                  activeTab === 'recover' ? 'active' : ''
+                }`}
+              >
+                Recover
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'community'}
+                onClick={() => handleSelectTab('community')}
+                aria-label="Community"
+                className={`game-tab px-2.5 py-1.5 text-lg cursor-pointer whitespace-nowrap shrink-0 ${
+                  activeTab === 'community' ? 'active' : ''
+                }`}
+              >
+                ✦
+              </button>
+            </div>
+
+            <div className="game-panel relative z-20 p-4 sm:p-5 min-h-[268px] flex flex-col justify-between">
+              {activeTab === 'register' && (
+                <form onSubmit={handleRegister} className="tab-animate space-y-3.5">
+                  <input
+                    required
+                    minLength={3}
+                    maxLength={20}
+                    pattern="[A-Za-z0-9_]+"
+                    autoComplete="username"
+                    placeholder="Name"
+                    value={regUsername}
+                    onChange={(e) => setRegUsername(e.target.value)}
+                    className="game-input w-full h-14 px-4 text-xl sm:text-2xl font-semibold rounded-[3px]"
+                  />
+                  <input
+                    required
+                    type="email"
+                    autoComplete="email"
+                    placeholder="Email"
+                    value={regEmail}
+                    onChange={(e) => setRegEmail(e.target.value)}
+                    className="game-input w-full h-14 px-4 text-xl sm:text-2xl font-semibold rounded-[3px]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="game-btn w-full h-14 text-2xl sm:text-[26px] font-bold rounded-[3px] cursor-pointer whitespace-nowrap"
+                  >
+                    {busy ? 'Please wait...' : 'Register'}
+                  </button>
+                </form>
+              )}
+
+              {activeTab === 'login' && (
+                <form onSubmit={handleLogin} className="tab-animate space-y-3.5">
+                  <input
+                    required
+                    minLength={3}
+                    maxLength={20}
+                    autoComplete="username"
+                    placeholder="Name"
+                    value={loginUsername}
+                    onChange={(e) => setLoginUsername(e.target.value)}
+                    className="game-input w-full h-14 px-4 text-xl sm:text-2xl font-semibold rounded-[3px]"
+                  />
+                  <input
+                    required
+                    type="password"
+                    autoComplete="current-password"
+                    placeholder="Password"
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    className="game-input w-full h-14 px-4 text-xl sm:text-2xl font-semibold rounded-[3px]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="game-btn w-full h-14 text-2xl sm:text-[26px] font-bold rounded-[3px] cursor-pointer whitespace-nowrap"
+                  >
+                    {busy ? 'Please wait...' : 'Login'}
+                  </button>
+                </form>
+              )}
+
+              {activeTab === 'recover' && (
+                <form onSubmit={handleRecover} className="tab-animate space-y-3.5">
+                  <input
+                    required
+                    type="email"
+                    autoComplete="email"
+                    placeholder="Registered Email"
+                    value={recoverEmail}
+                    onChange={(e) => setRecoverEmail(e.target.value)}
+                    className="game-input w-full h-14 px-4 text-xl sm:text-2xl font-semibold rounded-[3px]"
+                  />
+                  <div className="h-14 flex items-center px-3 bg-[#14151a]/75 border border-[#282a34] rounded-[3px] text-sm text-gray-300">
+                    A secure recovery reset will be prepared if the account exists.
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="game-btn w-full h-14 text-xl sm:text-2xl font-bold rounded-[3px] cursor-pointer whitespace-nowrap"
+                  >
+                    {busy ? 'Please wait...' : 'Recover Account'}
+                  </button>
+                </form>
+              )}
+
+              {activeTab === 'community' && (
+                <div className="tab-animate space-y-3.5">
+                  <div className="p-3.5 bg-[#14151a] border-2 border-[#252834] rounded-[3px] space-y-1.5">
+                    <div className="text-lg font-bold text-indigo-300">
+                      Breaworlds Discord Server
+                    </div>
+                    <p className="text-sm text-gray-300">
+                      Join the community Discord server at{' '}
+                      <span className="text-indigo-200 font-semibold">discord.gg/breaworlds</span>.
+                    </p>
+                  </div>
+                  <a
+                    href="https://discord.gg/breaworlds"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="game-btn w-full h-14 text-xl sm:text-2xl font-bold rounded-[3px] flex items-center justify-center whitespace-nowrap"
+                  >
+                    Open Discord Server
+                  </a>
+                  <button
+                    type="button"
+                    onClick={handleCopyCommunity}
+                    className="game-btn w-full h-11 text-base font-bold rounded-[3px] cursor-pointer whitespace-nowrap"
+                  >
+                    Copy Invite Link
+                  </button>
+                </div>
+              )}
+
+              {feedback && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className={`mt-3 p-2.5 border rounded-[3px] text-sm font-medium ${
+                    feedback.type === 'error'
+                      ? 'bg-[#450a0a]/85 border-[#ef4444]/60 text-[#fecaca]'
+                      : feedback.type === 'success'
+                      ? 'bg-[#052e16]/85 border-[#10b981]/60 text-[#a7f3d0]'
+                      : 'bg-[#082f49]/85 border-[#38bdf8]/60 text-[#bae6fd]'
+                  }`}
+                >
+                  {feedback.message}
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* Right Column: Info & World Entry Panel */}
+          <aside className="game-panel p-5 sm:p-6 min-h-[268px] flex flex-col justify-between gap-4">
+            <div key={activeTab} className="tab-animate space-y-2.5">
+              <h1 className="text-3xl sm:text-[38px] font-bold tracking-tight leading-tight text-balance">
+                {TAB_COPY[activeTab].title}
+              </h1>
+              <p className="text-[15px] sm:text-[17px] font-medium text-gray-100 leading-snug">
+                {TAB_COPY[activeTab].body}
+              </p>
+            </div>
+
+            <div className="space-y-3">
+              <div className="space-y-1">
+                <p className="text-[#f3df8a] text-[15px] sm:text-[16px] font-semibold">
+                  Welcome to The New Breaworlds!
+                </p>
+                <p
+                  className={`text-[14px] font-bold ${
+                    connStatus === 'authenticated'
+                      ? 'text-emerald-400'
+                      : connStatus === 'offline'
+                      ? 'text-rose-400'
+                      : 'text-[#facc15]'
+                  }`}
+                >
+                  {connLabel}
+                </p>
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => onStartGame(authPlayer, authToken, 'WINTER')}
+                  className="flex-1 h-12 px-5 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 border-2 border-emerald-900 text-white text-lg font-bold shadow-[inset_0_1px_rgba(255,255,255,0.22)] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  {authPlayer ? `Play as ${authPlayer.username}` : 'Play as Guest'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onStartGame(authPlayer, authToken, 'START')}
+                  className="h-12 px-4 rounded-[3px] game-btn text-base font-bold cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  Enter START
+                </button>
+              </div>
+
+              <p className="text-xs text-slate-300/90 font-sans">
+                WASD / Arrows Move · Space Jump · Click Break &amp; Build · 1-9 Hotbar · Esc Pause
+              </p>
+            </div>
+          </aside>
+        </div>
+      </main>
+
+      {/* Bottom Studio Credits (copied from user's Google Site) */}
+      <footer className="relative z-10 w-full px-3 sm:px-5 py-2.5 flex flex-col sm:flex-row items-center sm:items-end justify-between gap-1.5 text-xs sm:text-[15px] font-semibold text-white pixel-shadow">
+        <div className="text-center sm:text-left leading-snug">
+          <div>All rights reserved ® Bitdawn Studios</div>
+          <div>Helped with © Mailbox Studios</div>
+        </div>
+        <div>Version 1.0.0 Beta</div>
+      </footer>
+    </div>
+  );
+};

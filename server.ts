@@ -1,0 +1,552 @@
+import express from 'express';
+import fs from 'fs/promises';
+import path from 'path';
+import crypto from 'crypto';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const DATA_DIR = path.join(__dirname, 'data');
+const STORE_PATH = path.join(DATA_DIR, 'breaworlds_store.json');
+
+export interface PlayerProfile {
+  username: string;
+  email: string;
+  gems: number;
+  inventory: Record<string, number>;
+  wearables: {
+    hat: string | null;
+    wings: string | null;
+    tool: string | null;
+  };
+  discoveredSplices: string[];
+  createdAt: string;
+}
+
+interface StoredAccount {
+  username: string;
+  email: string;
+  passwordHash: string | null;
+  salt: string;
+  profile: PlayerProfile;
+}
+
+interface PlantedTree {
+  x: number;
+  y: number;
+  seedId: string;
+  plantedAt: number;
+  growDurationMs: number;
+}
+
+interface StoredWorld {
+  name: string;
+  width: number;
+  height: number;
+  tiles: string[];
+  bgTiles: string[];
+  trees: PlantedTree[];
+  owner: string | null;
+  worldLockPos: { x: number; y: number } | null;
+  smallLocks: Array<{ x: number; y: number; owner: string }>;
+  spawnX: number;
+  spawnY: number;
+  theme: 'winter' | 'meadow' | 'cavern' | 'sky';
+  updatedAt: string;
+}
+
+interface StoreData {
+  accounts: Record<string, StoredAccount>;
+  sessions: Record<string, string>;
+  worlds: Record<string, StoredWorld>;
+}
+
+const WORLD_WIDTH = 60;
+const WORLD_HEIGHT = 32;
+
+function defaultStarterInventory(): Record<string, number> {
+  return {
+    fist: 1,
+    dirt_block: 24,
+    snow_block: 12,
+    wood_block: 8,
+    dirt_seed: 6,
+    snow_seed: 4,
+    rock_seed: 3,
+    small_lock: 1,
+  };
+}
+
+function hashPassword(password: string, salt: string): string {
+  return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+
+function createInitialWorld(rawName: string): StoredWorld {
+  const name = rawName.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
+  const tiles = new Array<string>(WORLD_WIDTH * WORLD_HEIGHT).fill('air');
+  const bgTiles = new Array<string>(WORLD_WIDTH * WORLD_HEIGHT).fill('none');
+  const trees: PlantedTree[] = [];
+
+  const isWinter = name === 'WINTER' || name === 'START' || name.includes('SNOW') || name.includes('ICE');
+  const isParkour = name === 'PARKOUR';
+  const isFarm = name === 'FARM';
+  const isTrade = name === 'TRADE';
+
+  const theme: StoredWorld['theme'] = isWinter
+    ? 'winter'
+    : isParkour
+    ? 'sky'
+    : isTrade
+    ? 'cavern'
+    : 'meadow';
+
+  const surfaceY = 20;
+  const spawnX = 8;
+  const spawnY = surfaceY - 1;
+
+  // Deterministic pseudo-random helper seeded by world name
+  let seed = 0;
+  for (let i = 0; i < name.length; i++) {
+    seed = (seed * 31 + name.charCodeAt(i)) >>> 0;
+  }
+  const nextRand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+
+  for (let y = 0; y < WORLD_HEIGHT; y++) {
+    for (let x = 0; x < WORLD_WIDTH; x++) {
+      const idx = y * WORLD_WIDTH + x;
+      if (y === WORLD_HEIGHT - 1) {
+        tiles[idx] = 'bedrock';
+        bgTiles[idx] = 'dirt_bg';
+      } else if (y >= surfaceY) {
+        bgTiles[idx] = 'dirt_bg';
+        if (y === surfaceY) {
+          tiles[idx] = isWinter ? 'snow_block' : isTrade ? 'brick_block' : 'dirt_block';
+        } else if (y >= WORLD_HEIGHT - 4) {
+          if (y === WORLD_HEIGHT - 2 && nextRand() < 0.14 && Math.abs(x - spawnX) > 6) {
+            tiles[idx] = 'lava_block';
+          } else {
+            tiles[idx] = 'rock_block';
+          }
+        } else {
+          const r = nextRand();
+          if (r < 0.14) tiles[idx] = 'rock_block';
+          else if (isWinter && r < 0.24) tiles[idx] = 'ice_block';
+          else tiles[idx] = 'dirt_block';
+        }
+      }
+    }
+  }
+
+  // Place White Door spawn portal & bedrock base under it
+  tiles[spawnY * WORLD_WIDTH + spawnX] = 'white_door';
+  tiles[(spawnY + 1) * WORLD_WIDTH + spawnX] = 'bedrock';
+
+  if (isParkour) {
+    // Floating sky platforms & lava pit
+    for (let x = 12; x < WORLD_WIDTH - 4; x++) {
+      tiles[surfaceY * WORLD_WIDTH + x] = 'lava_block';
+    }
+    const platforms = [
+      { x: 13, y: 17, w: 3, block: 'snow_block' },
+      { x: 18, y: 15, w: 3, block: 'ice_block' },
+      { x: 24, y: 13, w: 3, block: 'wood_block' },
+      { x: 30, y: 15, w: 3, block: 'brick_block' },
+      { x: 36, y: 12, w: 4, block: 'ice_block' },
+      { x: 43, y: 10, w: 4, block: 'gold_block' },
+      { x: 50, y: 13, w: 5, block: 'snow_block' },
+    ];
+    for (const p of platforms) {
+      for (let dx = 0; dx < p.w; dx++) {
+        tiles[p.y * WORLD_WIDTH + p.x + dx] = p.block;
+      }
+    }
+    trees.push({
+      x: 52,
+      y: 12,
+      seedId: 'gem_seed',
+      plantedAt: Date.now() - 20000,
+      growDurationMs: 10000,
+    });
+  } else if (isFarm) {
+    // Rows of ready-to-harvest trees
+    for (let x = 14; x <= 44; x += 4) {
+      tiles[(surfaceY - 3) * WORLD_WIDTH + x] = 'dirt_block';
+      tiles[(surfaceY - 3) * WORLD_WIDTH + x + 1] = 'dirt_block';
+      trees.push({
+        x,
+        y: surfaceY - 4,
+        seedId: x % 8 === 0 ? 'timber_seed' : 'dirt_seed',
+        plantedAt: Date.now() - 15000,
+        growDurationMs: 7000,
+      });
+    }
+  } else if (isTrade) {
+    // Cozy trading plaza with display pillars and glass arch
+    for (let x = 14; x <= 26; x++) {
+      tiles[(surfaceY - 5) * WORLD_WIDTH + x] = 'wood_block';
+    }
+    for (let y = surfaceY - 4; y < surfaceY; y++) {
+      bgTiles[y * WORLD_WIDTH + 14] = 'wood_bg';
+      bgTiles[y * WORLD_WIDTH + 26] = 'wood_bg';
+    }
+    tiles[(surfaceY - 1) * WORLD_WIDTH + 20] = 'gold_block';
+  } else {
+    // Cozy starter cabin & winter trees in START / WINTER / custom worlds
+    for (let x = 16; x <= 23; x++) {
+      tiles[(surfaceY - 5) * WORLD_WIDTH + x] = 'wood_block';
+      for (let y = surfaceY - 4; y < surfaceY; y++) {
+        bgTiles[y * WORLD_WIDTH + x] = 'wood_bg';
+      }
+    }
+    for (let y = surfaceY - 4; y < surfaceY; y++) {
+      if (y < surfaceY - 2) {
+        tiles[y * WORLD_WIDTH + 16] = 'wood_block';
+        tiles[y * WORLD_WIDTH + 23] = 'wood_block';
+      }
+    }
+    tiles[(surfaceY - 3) * WORLD_WIDTH + 19] = 'glass_block';
+    tiles[(surfaceY - 3) * WORLD_WIDTH + 20] = 'glass_block';
+    tiles[(surfaceY - 6) * WORLD_WIDTH + 17] = isWinter ? 'snow_block' : 'brick_block';
+    tiles[(surfaceY - 6) * WORLD_WIDTH + 18] = isWinter ? 'snow_block' : 'brick_block';
+    tiles[(surfaceY - 6) * WORLD_WIDTH + 19] = isWinter ? 'snow_block' : 'brick_block';
+    tiles[(surfaceY - 6) * WORLD_WIDTH + 20] = isWinter ? 'snow_block' : 'brick_block';
+    tiles[(surfaceY - 6) * WORLD_WIDTH + 21] = isWinter ? 'snow_block' : 'brick_block';
+    tiles[(surfaceY - 6) * WORLD_WIDTH + 22] = isWinter ? 'snow_block' : 'brick_block';
+
+    // Some starter trees & floating blocks
+    trees.push({
+      x: 28,
+      y: surfaceY - 1,
+      seedId: isWinter ? 'snow_seed' : 'dirt_seed',
+      plantedAt: Date.now() - 15000,
+      growDurationMs: 6000,
+    });
+    trees.push({
+      x: 34,
+      y: surfaceY - 1,
+      seedId: 'rock_seed',
+      plantedAt: Date.now() - 15000,
+      growDurationMs: 8000,
+    });
+    tiles[(surfaceY - 4) * WORLD_WIDTH + 38] = isWinter ? 'ice_block' : 'brick_block';
+    tiles[(surfaceY - 4) * WORLD_WIDTH + 39] = isWinter ? 'ice_block' : 'brick_block';
+    tiles[(surfaceY - 4) * WORLD_WIDTH + 40] = isWinter ? 'ice_block' : 'brick_block';
+  }
+
+  return {
+    name,
+    width: WORLD_WIDTH,
+    height: WORLD_HEIGHT,
+    tiles,
+    bgTiles,
+    trees,
+    owner: name === 'START' || name === 'TRADE' ? 'Bitdawn' : null,
+    worldLockPos:
+      name === 'START' || name === 'TRADE'
+        ? { x: spawnX + 2, y: surfaceY - 1 }
+        : null,
+    smallLocks: [],
+    spawnX,
+    spawnY,
+    theme,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+let store: StoreData = {
+  accounts: {},
+  sessions: {},
+  worlds: {},
+};
+
+async function loadStore(): Promise<void> {
+  try {
+    await fs.mkdir(DATA_DIR, { recursive: true });
+    const raw = await fs.readFile(STORE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as StoreData;
+    store = {
+      accounts: parsed.accounts || {},
+      sessions: parsed.sessions || {},
+      worlds: parsed.worlds || {},
+    };
+  } catch {
+    store = {
+      accounts: {},
+      sessions: {},
+      worlds: {},
+    };
+  }
+
+  const starterNames = ['START', 'WINTER', 'FARM', 'TRADE', 'PARKOUR'];
+  let dirty = false;
+  for (const w of starterNames) {
+    if (!store.worlds[w]) {
+      store.worlds[w] = createInitialWorld(w);
+      dirty = true;
+    }
+  }
+  if (dirty) {
+    await saveStore();
+  }
+}
+
+let saveQueue: Promise<void> = Promise.resolve();
+function saveStore(): Promise<void> {
+  saveQueue = saveQueue.then(async () => {
+    await fs.mkdir(DATA_DIR, { recursive: true });
+    await fs.writeFile(STORE_PATH, JSON.stringify(store), 'utf8');
+  });
+  return saveQueue;
+}
+
+function issueToken(username: string): string {
+  const token = crypto.randomBytes(24).toString('hex');
+  store.sessions[token] = username.toLowerCase();
+  return token;
+}
+
+function getAuthAccount(req: express.Request): StoredAccount | null {
+  const auth = req.headers.authorization;
+  if (!auth || !auth.startsWith('Bearer ')) return null;
+  const token = auth.slice(7).trim();
+  const key = store.sessions[token];
+  if (!key) return null;
+  return store.accounts[key] || null;
+}
+
+async function startServer() {
+  await loadStore();
+
+  const app = express();
+  app.use(express.json({ limit: '2mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      status: 'online',
+      service: 'Breaworlds 2 Account & World Service',
+      version: '1.0.0 Beta',
+    });
+  });
+
+  app.post('/api/register', async (req, res) => {
+    const usernameRaw = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const emailRaw = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const passwordRaw = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!/^[A-Za-z0-9_]{3,20}$/.test(usernameRaw)) {
+      res.status(400).json({ error: 'Name must be 3-20 characters (letters, numbers, underscore).' });
+      return;
+    }
+    if (!emailRaw || !emailRaw.includes('@')) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+
+    const key = usernameRaw.toLowerCase();
+    if (store.accounts[key]) {
+      res.status(409).json({ error: 'That player name is already registered. Try logging in!' });
+      return;
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const passwordHash = passwordRaw.length >= 4 ? hashPassword(passwordRaw, salt) : null;
+
+    const profile: PlayerProfile = {
+      username: usernameRaw,
+      email: emailRaw,
+      gems: 150,
+      inventory: defaultStarterInventory(),
+      wearables: { hat: null, wings: null, tool: null },
+      discoveredSplices: [],
+      createdAt: new Date().toISOString(),
+    };
+
+    store.accounts[key] = {
+      username: usernameRaw,
+      email: emailRaw,
+      passwordHash,
+      salt,
+      profile,
+    };
+
+    const accessToken = issueToken(usernameRaw);
+    await saveStore();
+
+    res.status(201).json({
+      message: `Account "${usernameRaw}" created! Ready to enter Breaworlds 2.`,
+      username: usernameRaw,
+      accessToken,
+      player: profile,
+    });
+  });
+
+  app.post('/api/login', async (req, res) => {
+    const usernameRaw = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const passwordRaw = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!usernameRaw || !passwordRaw) {
+      res.status(400).json({ error: 'Enter both your player name and password.' });
+      return;
+    }
+
+    const key = usernameRaw.toLowerCase();
+    const account = store.accounts[key];
+    if (!account) {
+      res.status(401).json({ error: 'Account not found. Register a new account first.' });
+      return;
+    }
+
+    if (account.passwordHash === null) {
+      // First-time password binding if registered from email-only portal flow
+      account.passwordHash = hashPassword(passwordRaw, account.salt);
+    } else {
+      const candidate = hashPassword(passwordRaw, account.salt);
+      const valid = crypto.timingSafeEqual(
+        Buffer.from(candidate, 'hex'),
+        Buffer.from(account.passwordHash, 'hex'),
+      );
+      if (!valid) {
+        res.status(401).json({ error: 'Incorrect password. Please try again.' });
+        return;
+      }
+    }
+
+    const accessToken = issueToken(account.username);
+    await saveStore();
+
+    res.json({
+      accessToken,
+      username: account.username,
+      player: account.profile,
+    });
+  });
+
+  app.post('/api/recover', async (req, res) => {
+    const emailRaw = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    if (!emailRaw || !emailRaw.includes('@')) {
+      res.status(400).json({ error: 'Please provide a valid registered email address.' });
+      return;
+    }
+    const found = Object.values(store.accounts).find((acc) => acc.email === emailRaw);
+    if (found) {
+      // Allow immediate password reset on next login for local portal convenience
+      found.passwordHash = null;
+      await saveStore();
+    }
+    res.json({
+      message: 'If an account matches that email, recovery instructions have been issued.',
+    });
+  });
+
+  app.get('/api/player', (req, res) => {
+    const account = getAuthAccount(req);
+    if (!account) {
+      res.status(401).json({ error: 'Not authenticated' });
+      return;
+    }
+    res.json({ player: account.profile });
+  });
+
+  app.post('/api/player/sync', async (req, res) => {
+    const account = getAuthAccount(req);
+    if (!account) {
+      res.status(401).json({ error: 'Not authenticated' });
+      return;
+    }
+    const body = req.body;
+    if (typeof body?.gems === 'number' && Number.isFinite(body.gems) && body.gems >= 0) {
+      account.profile.gems = Math.floor(body.gems);
+    }
+    if (body?.inventory && typeof body.inventory === 'object') {
+      account.profile.inventory = body.inventory;
+    }
+    if (body?.wearables && typeof body.wearables === 'object') {
+      account.profile.wearables = body.wearables;
+    }
+    if (Array.isArray(body?.discoveredSplices)) {
+      account.profile.discoveredSplices = body.discoveredSplices;
+    }
+    await saveStore();
+    res.json({ player: account.profile });
+  });
+
+  app.get('/api/worlds', (_req, res) => {
+    const list = Object.values(store.worlds).map((w) => ({
+      name: w.name,
+      theme: w.theme,
+      owner: w.owner,
+      locked: Boolean(w.worldLockPos),
+      updatedAt: w.updatedAt,
+    }));
+    res.json({ worlds: list });
+  });
+
+  app.get('/api/worlds/:name', async (req, res) => {
+    const raw = req.params.name || 'START';
+    const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
+    if (!store.worlds[clean]) {
+      store.worlds[clean] = createInitialWorld(clean);
+      await saveStore();
+    }
+    res.json({ world: store.worlds[clean] });
+  });
+
+  app.put('/api/worlds/:name', async (req, res) => {
+    const raw = req.params.name || 'START';
+    const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
+    const existing = store.worlds[clean] || createInitialWorld(clean);
+    const body = req.body;
+
+    if (Array.isArray(body?.tiles) && body.tiles.length === WORLD_WIDTH * WORLD_HEIGHT) {
+      existing.tiles = body.tiles;
+    }
+    if (Array.isArray(body?.bgTiles) && body.bgTiles.length === WORLD_WIDTH * WORLD_HEIGHT) {
+      existing.bgTiles = body.bgTiles;
+    }
+    if (Array.isArray(body?.trees)) {
+      existing.trees = body.trees;
+    }
+    if (body?.owner !== undefined) {
+      existing.owner = body.owner;
+    }
+    if (body?.worldLockPos !== undefined) {
+      existing.worldLockPos = body.worldLockPos;
+    }
+    if (Array.isArray(body?.smallLocks)) {
+      existing.smallLocks = body.smallLocks;
+    }
+    existing.updatedAt = new Date().toISOString();
+    store.worlds[clean] = existing;
+    await saveStore();
+    res.json({ world: existing });
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.join(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Breaworlds 2 server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start Breaworlds 2 server:', err);
+  process.exit(1);
+});
