@@ -47,29 +47,29 @@ Plant a base seed on open ground above a solid block, then plant the second seed
 
 ## Getting Started (GitHub Pages, Git & ZIP Installer)
 
-### Option 1: Play Online (`breaworlds.ai.studio`)
+### Option 1: Play Online
 
-Breaworlds 2 is an online game powered by `server.ts` (`/api/register`, `/api/login`, `/api/worlds`, and live SSE multiplayer streams), configured to launch at `https://breaworlds.ai.studio`. You can also host on any Node.js cloud host (`npm run build && npm start`).
+Breaworlds 2 is an online game powered by `server.ts` (`/api/register`, `/api/login`, `/api/worlds`, and live SSE multiplayer streams). Publish directly from AI Studio or host on any Node.js cloud host (`npm run build && npm start`).
 
-This repo includes `.github/workflows/pages.yml` for GitHub Actions builds when pushing to `main` (note: static GitHub Pages alone does not run the Node API backend, so online features require the Node server).
+This repo includes `.github/workflows/pages.yml` for GitHub Actions verification and GitHub Pages routing on pushes to `main`.
 
-### Option 2: Download ZIP or Clone with Git (One-Click Installer)
+### Option 2: Download ZIP or Clone with Git (One-Click Launcher)
 
-Anyone who downloads your repository as a **ZIP** (`Code → Download ZIP` on GitHub) or clones it via Git can launch the installer and web portal with one click:
+Anyone who downloads your repository as a **ZIP** (`Code → Download ZIP` on GitHub) or clones it via Git can launch the game with one click:
 
 ```bash
 git clone https://github.com/<your-username>/<your-repo>.git
 cd <your-repo>
 ```
 
-- **Windows**: Double-click `install-and-play.bat` (auto-installs Node.js dependencies, opens `https://breaworlds.ai.studio` in your browser, and starts the local Node.js server on port `3000`).
+- **Windows**: Double-click `install-and-play.bat` to launch directly into the online game.
 - **macOS / Linux**: Run `chmod +x install-and-play.sh && ./install-and-play.sh`.
 
 ### Manual Terminal Commands
 
 ```bash
 npm install
-npm run dev      # Starts Express + Vite dev server on http://localhost:3000
+npm run dev      # Starts Express + Vite server
 npm run build    # Builds static dist/ bundle
 npm start        # Runs production server
 npm run lint     # TypeScript check

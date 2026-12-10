@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { findSpliceRecipe, ITEMS } from '../game/items';
 import { gameAudio } from '../game/audio';
-import { PlayerProfile, RemotePlayerState, WorldData } from '../game/types';
+import { OverheadBubble, PlayerProfile, RemotePlayerState, WorldData, WrenchTarget } from '../game/types';
 
 interface GameCanvasProps {
   world: WorldData;
@@ -9,7 +9,11 @@ interface GameCanvasProps {
   selectedItemId: string;
   paused: boolean;
   remotePlayers?: RemotePlayerState[];
+  chatBubbles?: Record<string, OverheadBubble>;
+  playerPosRef?: React.MutableRefObject<{ x: number; y: number; facing: 1 | -1 }>;
   onPositionBroadcast?: (x: number, y: number, facing: 1 | -1) => void;
+  onWrenchInspect?: (target: WrenchTarget) => void;
+  onPickupWorldDrop?: (dropId: string) => void;
   onUpdateProfile: (updater: (prev: PlayerProfile) => PlayerProfile) => void;
   onWorldMutated: (world: WorldData) => void;
   onToast: (msg: string, tone?: 'info' | 'warn' | 'good') => void;
@@ -62,7 +66,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   selectedItemId,
   paused,
   remotePlayers = [],
+  chatBubbles = {},
+  playerPosRef,
   onPositionBroadcast,
+  onWrenchInspect,
+  onPickupWorldDrop,
   onUpdateProfile,
   onWorldMutated,
   onToast,
@@ -78,7 +86,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   const selectedItemRef = useRef<string>(selectedItemId);
   const pausedRef = useRef<boolean>(paused);
   const remotePlayersRef = useRef<RemotePlayerState[]>(remotePlayers);
+  const chatBubblesRef = useRef<Record<string, OverheadBubble>>(chatBubbles);
   const onPositionBroadcastRef = useRef(onPositionBroadcast);
+  const onWrenchInspectRef = useRef(onWrenchInspect);
+  const onPickupWorldDropRef = useRef(onPickupWorldDrop);
 
   useEffect(() => {
     worldRef.current = world;
@@ -101,8 +112,20 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   }, [remotePlayers]);
 
   useEffect(() => {
+    chatBubblesRef.current = chatBubbles;
+  }, [chatBubbles]);
+
+  useEffect(() => {
     onPositionBroadcastRef.current = onPositionBroadcast;
   }, [onPositionBroadcast]);
+
+  useEffect(() => {
+    onWrenchInspectRef.current = onWrenchInspect;
+  }, [onWrenchInspect]);
+
+  useEffect(() => {
+    onPickupWorldDropRef.current = onPickupWorldDrop;
+  }, [onPickupWorldDrop]);
 
   // Physics & simulation state stored purely in a ref
   const simRef = useRef({
@@ -184,6 +207,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     let cachedSkyTheme = '';
     let cachedSkyHeight = 0;
     const remoteLerp = new Map<string, { x: number; y: number }>();
+    const claimedDrops = new Map<string, number>();
     let lastPresenceSentAt = 0;
     let lastSentX = -999;
     let lastSentY = -999;
@@ -329,11 +353,16 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     };
 
     const canEditTile = (w: WorldData, tx: number, ty: number, username: string): boolean => {
-      if (w.owner && w.owner !== username) {
+      if (w.owner && w.owner !== username && !(w.worldAccess || []).includes(username)) {
         return false;
       }
       for (const lock of w.smallLocks) {
-        if (lock.owner !== username && Math.abs(lock.x - tx) <= 4 && Math.abs(lock.y - ty) <= 4) {
+        if (
+          lock.owner !== username &&
+          !(lock.access || []).includes(username) &&
+          Math.abs(lock.x - tx) <= 4 &&
+          Math.abs(lock.y - ty) <= 4
+        ) {
           return false;
         }
       }
@@ -352,6 +381,83 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
       if (tx < 0 || ty < 0 || tx >= w.width || ty >= w.height) return;
 
+      const activeId = forcePunch ? 'fist' : selectedItemRef.current;
+      const idx = ty * w.width + tx;
+      const tileId = w.tiles[idx];
+      const existingTreeIdx = w.trees.findIndex((t) => t.x === tx && t.y === ty);
+      const existingTree = existingTreeIdx >= 0 ? w.trees[existingTreeIdx] : null;
+
+      // 0. WRENCH INSPECTION & LOCK SETTINGS (works on players, locks, trees, and blocks)
+      if (activeId === 'wrench' && !forcePunch) {
+        s.mouseDownLeft = false;
+        const worldMouseX = s.mouseX + s.camX;
+        const worldMouseY = s.mouseY + s.camY;
+
+        // Check remote players first
+        for (const rp of remotePlayersRef.current) {
+          if (Math.hypot(worldMouseX - (rp.x + s.w / 2), worldMouseY - (rp.y + s.h / 2)) <= 28) {
+            onWrenchInspectRef.current?.({
+              kind: 'player',
+              username: rp.username,
+              isSelf: false,
+              wearables: rp.wearables,
+            });
+            return;
+          }
+        }
+        // Check self
+        if (Math.hypot(worldMouseX - (s.px + s.w / 2), worldMouseY - (s.py + s.h / 2)) <= 28) {
+          onWrenchInspectRef.current?.({
+            kind: 'player',
+            username: p.username,
+            isSelf: true,
+            wearables: p.wearables,
+          });
+          return;
+        }
+        if (tileId === 'world_lock') {
+          onWrenchInspectRef.current?.({
+            kind: 'world_lock',
+            tx,
+            ty,
+            owner: w.owner,
+            access: w.worldAccess || [],
+          });
+          return;
+        }
+        if (tileId === 'small_lock') {
+          const lock = w.smallLocks.find((l) => l.x === tx && l.y === ty);
+          onWrenchInspectRef.current?.({
+            kind: 'small_lock',
+            tx,
+            ty,
+            owner: lock?.owner || 'Unknown',
+            access: lock?.access || [],
+          });
+          return;
+        }
+        if (existingTree) {
+          onWrenchInspectRef.current?.({
+            kind: 'tree',
+            tx,
+            ty,
+            seedId: existingTree.seedId,
+            plantedAt: existingTree.plantedAt,
+            growDurationMs: existingTree.growDurationMs,
+          });
+          return;
+        }
+        if (tileId && tileId !== 'air') {
+          onWrenchInspectRef.current?.({
+            kind: 'tile',
+            tx,
+            ty,
+            tileId,
+          });
+        }
+        return;
+      }
+
       const playerCenterX = (s.px + s.w / 2) / TILE_SIZE;
       const playerCenterY = (s.py + s.h / 2) / TILE_SIZE;
       const dist = Math.hypot(tx + 0.5 - playerCenterX, ty + 0.5 - playerCenterY);
@@ -359,12 +465,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         return;
       }
 
-      const activeId = forcePunch ? 'fist' : selectedItemRef.current;
       const activeItem = ITEMS[activeId] || ITEMS.fist;
-      const idx = ty * w.width + tx;
-      const tileId = w.tiles[idx];
-      const existingTreeIdx = w.trees.findIndex((t) => t.x === tx && t.y === ty);
-      const existingTree = existingTreeIdx >= 0 ? w.trees[existingTreeIdx] : null;
 
       // Check Lock protection
       if (!canEditTile(w, tx, ty, p.username)) {
@@ -841,6 +942,26 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             }
           }
 
+          // Shared multiplayer world drops proximity pickup
+          if (Array.isArray(w.droppedItems) && w.droppedItems.length > 0 && onPickupWorldDropRef.current) {
+            const nowEpochDrop = Date.now();
+            for (const wd of w.droppedItems) {
+              const lastAttempt = claimedDrops.get(wd.id) || 0;
+              if (nowEpochDrop - lastAttempt < 1500) continue;
+              const ownGraceOk = wd.droppedBy !== p.username || nowEpochDrop - wd.droppedAt > 1200;
+              if (!ownGraceOk) continue;
+              const dist = Math.hypot(playerMidX - wd.x, playerMidY - wd.y);
+              if (dist < 28) {
+                claimedDrops.set(wd.id, nowEpochDrop);
+                onPickupWorldDropRef.current(wd.id);
+              }
+            }
+          }
+
+          if (playerPosRef) {
+            playerPosRef.current = { x: s.px, y: s.py, facing: s.facing };
+          }
+
           // Update particles
           for (let i = 0; i < s.particles.length; i++) {
             const pt = s.particles[i];
@@ -1190,6 +1311,60 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         }
       }
 
+      // Draw Shared Multiplayer Dropped Items
+      if (Array.isArray(w.droppedItems)) {
+        for (let idx = 0; idx < w.droppedItems.length; idx++) {
+          const wd = w.droppedItems[idx];
+          const it = ITEMS[wd.itemId];
+          if (!it) continue;
+          const bob = Math.sin(nowPerf * 0.007 + idx) * 2.5;
+          ctx.fillStyle = it.color;
+          ctx.strokeStyle = '#0f172a';
+          ctx.lineWidth = 1.5;
+          if (it.category === 'seed') {
+            ctx.beginPath();
+            ctx.arc(wd.x, wd.y + bob, 7, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+          } else {
+            ctx.fillRect(wd.x - 8, wd.y - 8 + bob, 16, 16);
+            ctx.strokeRect(wd.x - 8, wd.y - 8 + bob, 16, 16);
+          }
+          if (wd.count > 1) {
+            ctx.font = '700 10px JetBrains Mono, monospace';
+            ctx.textAlign = 'center';
+            ctx.fillStyle = '#0f172a';
+            ctx.fillText(`${wd.count}`, wd.x + 1, wd.y - 11 + bob);
+            ctx.fillStyle = '#fef08a';
+            ctx.fillText(`${wd.count}`, wd.x, wd.y - 12 + bob);
+          }
+        }
+      }
+
+      // Helper for rendering overhead speech & emote bubbles
+      const drawBubble = (cx: number, topY: number, bubble: OverheadBubble) => {
+        ctx.save();
+        ctx.font = '600 11px Inter, sans-serif';
+        const padX = 8;
+        const text = bubble.text.slice(0, 64);
+        const tw = ctx.measureText(text).width;
+        const bw = Math.min(220, tw + padX * 2);
+        const bh = 22;
+        const bx = cx - bw / 2;
+        const by = topY - bh - 4;
+
+        ctx.fillStyle = bubble.kind === 'emote' ? 'rgba(14, 116, 144, 0.92)' : 'rgba(20, 23, 32, 0.92)';
+        ctx.strokeStyle = bubble.kind === 'emote' ? '#67e8f9' : '#f3e6b3';
+        ctx.lineWidth = 1.25;
+        ctx.fillRect(bx, by, bw, bh);
+        ctx.strokeRect(bx, by, bw, bh);
+
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'center';
+        ctx.fillText(text, cx, by + 15, bw - 8);
+        ctx.restore();
+      };
+
       // Draw Target Cursor Highlight
       const hoverTx = Math.floor((s.mouseX + s.camX) / TILE_SIZE);
       const hoverTy = Math.floor((s.mouseY + s.camY) / TILE_SIZE);
@@ -1292,6 +1467,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         ctx.fillText(rp.username, cur.x + s.w / 2 + 1, cur.y - 12);
         ctx.fillStyle = w.owner === rp.username ? '#fde047' : '#a7f3d0';
         ctx.fillText(rp.username, cur.x + s.w / 2, cur.y - 13);
+
+        const rBubble = chatBubblesRef.current[rp.username.toLowerCase()];
+        if (rBubble && Date.now() < rBubble.until) {
+          drawBubble(cur.x + s.w / 2, cur.y - 24, rBubble);
+        }
       }
       for (const id of remoteLerp.keys()) {
         if (!activeRemoteIds.has(id)) remoteLerp.delete(id);
@@ -1383,6 +1563,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         ctx.fillText(p.username, s.px + s.w / 2 + 1, s.py - 12);
         ctx.fillStyle = w.owner === p.username ? '#fde047' : '#ffffff';
         ctx.fillText(p.username, s.px + s.w / 2, s.py - 13);
+
+        const myBubble = chatBubblesRef.current[p.username.toLowerCase()];
+        if (myBubble && Date.now() < myBubble.until) {
+          drawBubble(s.px + s.w / 2, s.py - 24, myBubble);
+        }
       }
 
       // Draw Pooled Particles

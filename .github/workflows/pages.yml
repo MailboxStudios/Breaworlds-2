@@ -25,13 +25,31 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
       - name: Install dependencies
-        run: npm ci
+        run: npm install
 
-      - name: Build static bundle
-        run: npm run build
+      - name: Type check and build
+        run: |
+          npm run lint
+          npm run build
+
+      - name: Configure silent redirect for GitHub Pages
+        run: |
+          cat << 'EOF' > dist/index.html
+          <!doctype html>
+          <html lang="en">
+            <head>
+              <meta charset="UTF-8" />
+              <meta http-equiv="refresh" content="0; url=https://breaworlds.ai.studio" />
+              <title>BREA WORLDS 2</title>
+              <style>html,body{margin:0;height:100%;background:#141926;}</style>
+              <script>window.location.replace("https://breaworlds.ai.studio");</script>
+            </head>
+            <body></body>
+          </html>
+          EOF
+          cp dist/index.html dist/404.html
 
       - name: Upload GitHub Pages artifact
         uses: actions/upload-pages-artifact@v3

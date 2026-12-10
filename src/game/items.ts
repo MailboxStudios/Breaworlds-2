@@ -28,6 +28,17 @@ export const ITEMS: Record<string, GameItem> = {
     rarity: 1,
     description: 'Punch blocks, harvest ripe trees, and collect gems.',
   },
+  wrench: {
+    id: 'wrench',
+    name: 'Wrench',
+    category: 'tool',
+    color: '#94a3b8',
+    accentColor: '#cbd5e1',
+    hardness: 0,
+    solid: false,
+    rarity: 1,
+    description: 'Inspect players, configure World & Small Locks, or check trees.',
+  },
   dirt_block: {
     id: 'dirt_block',
     name: 'Dirt',

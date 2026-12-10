@@ -325,7 +325,7 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
       <header className="relative z-10 w-full px-1 pt-1 sm:px-2 sm:pt-1.5">
         <div className="server-banner w-full max-w-[1440px] mx-auto min-h-20 sm:h-24 flex flex-col justify-between px-3.5 py-2">
           <div className="flex items-center justify-between text-xs text-slate-400/80">
-            <span className="hidden sm:inline tracking-wide">breaworlds.ai.studio · UNRELEASED VERSION</span>
+            <span className="hidden sm:inline tracking-wide">UNRELEASED VERSION</span>
             <div className="ml-auto flex flex-col items-end">
               <span className="font-mono text-[11px] text-emerald-300/85">ACCOUNT SERVICE</span>
               <button

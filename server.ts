@@ -58,6 +58,16 @@ interface PlantedTree {
   growDurationMs: number;
 }
 
+interface WorldDropItem {
+  id: string;
+  itemId: string;
+  count: number;
+  x: number;
+  y: number;
+  droppedBy: string;
+  droppedAt: number;
+}
+
 interface StoredWorld {
   name: string;
   width: number;
@@ -67,7 +77,9 @@ interface StoredWorld {
   trees: PlantedTree[];
   owner: string | null;
   worldLockPos: { x: number; y: number } | null;
-  smallLocks: Array<{ x: number; y: number; owner: string }>;
+  worldAccess?: string[];
+  smallLocks: Array<{ x: number; y: number; owner: string; access?: string[] }>;
+  droppedItems?: WorldDropItem[];
   spawnX: number;
   spawnY: number;
   theme: 'winter' | 'meadow' | 'cavern' | 'sky';
@@ -567,8 +579,26 @@ async function startServer() {
     lastSeen: number;
   }
 
-  const worldSubscribers = new Map<string, Set<{ clientId: string; res: express.Response }>>();
+  interface ChatEntry {
+    id: string;
+    sender: string;
+    text: string;
+    kind: 'chat' | 'system' | 'whisper' | 'emote' | 'sb';
+    world?: string;
+    target?: string;
+    timestamp: number;
+  }
+
+  interface StreamSubscriber {
+    clientId: string;
+    username: string;
+    worldName: string;
+    res: express.Response;
+  }
+
+  const worldSubscribers = new Map<string, Set<StreamSubscriber>>();
   const worldPlayers = new Map<string, Map<string, LivePlayer>>();
+  const worldChats = new Map<string, ChatEntry[]>();
 
   const pruneAndGetPlayers = (worldName: string): LivePlayer[] => {
     const map = worldPlayers.get(worldName);
@@ -597,6 +627,29 @@ async function startServer() {
         subs.delete(sub);
       }
     }
+  };
+
+  const broadcastAllWorldsEvent = (eventName: string, payload: unknown) => {
+    const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const subs of worldSubscribers.values()) {
+      for (const sub of subs) {
+        try {
+          sub.res.write(frame);
+        } catch {
+          subs.delete(sub);
+        }
+      }
+    }
+  };
+
+  const pushWorldChat = (worldName: string, entry: ChatEntry) => {
+    if (!worldChats.has(worldName)) {
+      worldChats.set(worldName, []);
+    }
+    const list = worldChats.get(worldName)!;
+    list.push(entry);
+    if (list.length > 40) list.splice(0, list.length - 40);
+    broadcastWorldEvent(worldName, 'chat', { message: entry });
   };
 
   app.get('/api/worlds', (_req, res) => {
@@ -628,6 +681,7 @@ async function startServer() {
     const raw = req.params.name || 'START';
     const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
     const clientId = typeof req.query.clientId === 'string' ? req.query.clientId.slice(0, 64) : '';
+    const username = typeof req.query.username === 'string' ? req.query.username.slice(0, 24) : 'Player';
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -637,10 +691,14 @@ async function startServer() {
     if (!worldSubscribers.has(clean)) {
       worldSubscribers.set(clean, new Set());
     }
-    const sub = { clientId, res };
+    const sub: StreamSubscriber = { clientId, username, worldName: clean, res };
     worldSubscribers.get(clean)!.add(sub);
 
     res.write(`event: players\ndata: ${JSON.stringify({ players: pruneAndGetPlayers(clean) })}\n\n`);
+    const history = worldChats.get(clean) || [];
+    if (history.length > 0) {
+      res.write(`event: chat_history\ndata: ${JSON.stringify({ messages: history.slice(-20) })}\n\n`);
+    }
 
     const keepAlive = setInterval(() => {
       try {
@@ -698,6 +756,166 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  app.post('/api/worlds/:name/chat', (req, res) => {
+    const raw = req.params.name || 'START';
+    const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
+    const clientId = typeof req.body?.clientId === 'string' ? req.body.clientId.slice(0, 64) : '';
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim().slice(0, 24) : 'Player';
+    const text = typeof req.body?.text === 'string' ? req.body.text.trim().slice(0, 220) : '';
+    const kind = req.body?.kind === 'emote' || req.body?.kind === 'whisper' || req.body?.kind === 'sb'
+      ? req.body.kind
+      : 'chat';
+    const targetName = typeof req.body?.target === 'string' ? req.body.target.trim().slice(0, 24) : '';
+
+    if (!text) {
+      res.status(400).json({ error: 'Empty message' });
+      return;
+    }
+
+    const now = Date.now();
+    const id = `msg_${now}_${crypto.randomBytes(4).toString('hex')}`;
+
+    if (kind === 'whisper' && targetName) {
+      const targetLower = targetName.toLowerCase();
+      const delivered: StreamSubscriber[] = [];
+      for (const subs of worldSubscribers.values()) {
+        for (const sub of subs) {
+          if (sub.username.toLowerCase() === targetLower) {
+            delivered.push(sub);
+          }
+        }
+      }
+      if (delivered.length === 0) {
+        res.status(404).json({ error: `Player "${targetName}" is not online right now.` });
+        return;
+      }
+      const entry: ChatEntry = {
+        id,
+        sender: username,
+        target: delivered[0].username,
+        text,
+        kind: 'whisper',
+        world: clean,
+        timestamp: now,
+      };
+      const frame = `event: whisper\ndata: ${JSON.stringify({ message: entry })}\n\n`;
+      for (const sub of delivered) {
+        try {
+          sub.res.write(frame);
+        } catch {
+          // ignore closed socket
+        }
+      }
+      // Also echo back to sender if not already delivered (self-whisper handled cleanly)
+      if (username.toLowerCase() !== targetLower) {
+        const senderSubs = worldSubscribers.get(clean);
+        if (senderSubs) {
+          for (const sub of senderSubs) {
+            if (sub.clientId === clientId) {
+              try {
+                sub.res.write(frame);
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+      }
+      res.json({ ok: true, message: entry });
+      return;
+    }
+
+    if (kind === 'sb') {
+      const entry: ChatEntry = {
+        id,
+        sender: username,
+        text,
+        kind: 'sb',
+        world: clean,
+        timestamp: now,
+      };
+      broadcastAllWorldsEvent('super_broadcast', { message: entry });
+      res.json({ ok: true, message: entry });
+      return;
+    }
+
+    const entry: ChatEntry = {
+      id,
+      sender: username,
+      text,
+      kind,
+      world: clean,
+      timestamp: now,
+    };
+    pushWorldChat(clean, entry);
+    res.json({ ok: true, message: entry });
+  });
+
+  app.post('/api/worlds/:name/drop', async (req, res) => {
+    const raw = req.params.name || 'START';
+    const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
+    const existing = store.worlds[clean] || createInitialWorld(clean);
+    const itemId = typeof req.body?.itemId === 'string' ? req.body.itemId.trim().slice(0, 40) : '';
+    const countRaw = Number(req.body?.count);
+    const count = Number.isFinite(countRaw) ? Math.min(999, Math.max(1, Math.floor(countRaw))) : 1;
+    const x = typeof req.body?.x === 'number' && Number.isFinite(req.body.x) ? req.body.x : existing.spawnX * 36;
+    const y = typeof req.body?.y === 'number' && Number.isFinite(req.body.y) ? req.body.y : existing.spawnY * 36;
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim().slice(0, 24) : 'Player';
+
+    if (!itemId || itemId === 'fist' || itemId === 'wrench') {
+      res.status(400).json({ error: 'Cannot drop this tool.' });
+      return;
+    }
+
+    if (!Array.isArray(existing.droppedItems)) {
+      existing.droppedItems = [];
+    }
+
+    const drop: WorldDropItem = {
+      id: `drop_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+      itemId,
+      count,
+      x: Math.max(16, Math.min(WORLD_WIDTH * 36 - 16, x)),
+      y: Math.max(16, Math.min(WORLD_HEIGHT * 36 - 16, y)),
+      droppedBy: username,
+      droppedAt: Date.now(),
+    };
+
+    existing.droppedItems.push(drop);
+    if (existing.droppedItems.length > 60) {
+      existing.droppedItems.splice(0, existing.droppedItems.length - 60);
+    }
+    existing.updatedAt = new Date().toISOString();
+    store.worlds[clean] = existing;
+    await saveStore();
+    broadcastWorldEvent(clean, 'drops_update', { droppedItems: existing.droppedItems });
+    res.json({ ok: true, drop, droppedItems: existing.droppedItems });
+  });
+
+  app.post('/api/worlds/:name/pickup', async (req, res) => {
+    const raw = req.params.name || 'START';
+    const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
+    const existing = store.worlds[clean];
+    const dropId = typeof req.body?.dropId === 'string' ? req.body.dropId : '';
+    if (!existing || !Array.isArray(existing.droppedItems) || !dropId) {
+      res.status(404).json({ error: 'Drop no longer exists' });
+      return;
+    }
+
+    const idx = existing.droppedItems.findIndex((d) => d.id === dropId);
+    if (idx < 0) {
+      res.status(404).json({ error: 'Already picked up' });
+      return;
+    }
+
+    const [picked] = existing.droppedItems.splice(idx, 1);
+    existing.updatedAt = new Date().toISOString();
+    store.worlds[clean] = existing;
+    await saveStore();
+    broadcastWorldEvent(clean, 'drops_update', { droppedItems: existing.droppedItems });
+    res.json({ ok: true, picked, droppedItems: existing.droppedItems });
+  });
+
   app.put('/api/worlds/:name', async (req, res) => {
     const raw = req.params.name || 'START';
     const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
@@ -720,8 +938,19 @@ async function startServer() {
     if (body?.worldLockPos !== undefined) {
       existing.worldLockPos = body.worldLockPos;
     }
+    if (Array.isArray(body?.worldAccess)) {
+      existing.worldAccess = body.worldAccess.filter((n: unknown) => typeof n === 'string').slice(0, 24);
+    }
     if (Array.isArray(body?.smallLocks)) {
       existing.smallLocks = body.smallLocks;
+    }
+    if (
+      body?.theme === 'winter' ||
+      body?.theme === 'meadow' ||
+      body?.theme === 'cavern' ||
+      body?.theme === 'sky'
+    ) {
+      existing.theme = body.theme;
     }
     existing.updatedAt = new Date().toISOString();
     store.worlds[clean] = existing;

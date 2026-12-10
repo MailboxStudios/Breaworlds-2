@@ -1,10 +1,28 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { TitlePortal } from './components/TitlePortal';
 import { GameCanvas } from './components/GameCanvas';
-import { PauseModal, ShopModal, SpliceModal, WorldModal } from './components/GameModals';
-import { ITEMS, SHOP_PRODUCTS } from './game/items';
+import {
+  BackpackModal,
+  ItemActionModal,
+  PauseModal,
+  ShopModal,
+  SpliceModal,
+  WorldModal,
+  WrenchModal,
+} from './components/GameModals';
+import { ChatOverlay } from './components/ChatOverlay';
+import { ITEMS, SHOP_PRODUCTS, SPLICING_RECIPES } from './game/items';
 import { gameAudio } from './game/audio';
-import { GamePhase, PlayerProfile, RemotePlayerState, WorldData, WorldSummary } from './game/types';
+import {
+  ChatMessage,
+  GamePhase,
+  OverheadBubble,
+  PlayerProfile,
+  RemotePlayerState,
+  WorldData,
+  WorldSummary,
+  WrenchTarget,
+} from './game/types';
 
 const GUEST_STORAGE_KEY = 'breaworlds2_guest_profile_v1';
 const AUTH_STORAGE_KEY = 'breaworlds2_auth_session_v1';
@@ -36,7 +54,9 @@ function createGuestProfile(): PlayerProfile {
 
 export default function App() {
   const [phase, setPhase] = useState<GamePhase>('TITLE_MENU');
-  const [activeModal, setActiveModal] = useState<'none' | 'worlds' | 'shop' | 'recipes'>('none');
+  const [activeModal, setActiveModal] = useState<'none' | 'worlds' | 'shop' | 'recipes' | 'bag'>('none');
+  const [wrenchTarget, setWrenchTarget] = useState<WrenchTarget | null>(null);
+  const [itemAction, setItemAction] = useState<{ mode: 'drop' | 'trash'; itemId: string } | null>(null);
   const [authToken, setAuthToken] = useState<string | null>(() => {
     try {
       const saved = localStorage.getItem(AUTH_STORAGE_KEY);
@@ -68,6 +88,12 @@ export default function App() {
   const [world, setWorld] = useState<WorldData | null>(null);
   const [worldList, setWorldList] = useState<WorldSummary[]>([]);
   const [remotePlayers, setRemotePlayers] = useState<RemotePlayerState[]>([]);
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [chatOpen, setChatOpen] = useState<boolean>(false);
+  const [chatPrefill, setChatPrefill] = useState<string | null>(null);
+  const [lastWhisperSender, setLastWhisperSender] = useState<string | null>(null);
+  const [chatBubbles, setChatBubbles] = useState<Record<string, OverheadBubble>>({});
+  const [superBanner, setSuperBanner] = useState<{ sender: string; text: string; world?: string; until: number } | null>(null);
   const [selectedItemId, setSelectedItemId] = useState<string>('fist');
   const [hp, setHp] = useState<number>(3);
   const [respawnCounter, setRespawnCounter] = useState<number>(0);
@@ -78,6 +104,7 @@ export default function App() {
   const [retryingOnline, setRetryingOnline] = useState<boolean>(false);
   const [toast, setToast] = useState<{ msg: string; tone: 'info' | 'warn' | 'good' } | null>(null);
 
+  const playerPosRef = useRef<{ x: number; y: number; facing: 1 | -1 }>({ x: 300, y: 500, facing: 1 });
   const clientIdRef = useRef<string>(
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
       ? crypto.randomUUID()
@@ -299,13 +326,37 @@ export default function App() {
     [authToken],
   );
 
+  const appendSystemChat = useCallback((text: string) => {
+    setChatMessages((prev) => [
+      ...prev.slice(-60),
+      {
+        id: `sys_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        sender: 'System',
+        text,
+        kind: 'system',
+        timestamp: Date.now(),
+      },
+    ]);
+  }, []);
+
+  useEffect(() => {
+    if (!superBanner) return;
+    const ms = Math.max(500, superBanner.until - Date.now());
+    const t = window.setTimeout(() => setSuperBanner(null), ms);
+    return () => window.clearTimeout(t);
+  }, [superBanner]);
+
   useEffect(() => {
     if (phase === 'TITLE_MENU' || !world?.name || !isOnline) {
-      if (phase === 'TITLE_MENU') setRemotePlayers([]);
+      if (phase === 'TITLE_MENU') {
+        setRemotePlayers([]);
+        setChatMessages([]);
+        setChatBubbles({});
+      }
       return;
     }
     const worldName = world.name;
-    const streamUrl = `/api/worlds/${encodeURIComponent(worldName)}/stream?clientId=${encodeURIComponent(clientIdRef.current)}`;
+    const streamUrl = `/api/worlds/${encodeURIComponent(worldName)}/stream?clientId=${encodeURIComponent(clientIdRef.current)}&username=${encodeURIComponent(player.username)}`;
     const es = new EventSource(streamUrl);
 
     es.addEventListener('players', (ev) => {
@@ -332,10 +383,94 @@ export default function App() {
       }
     });
 
+    es.addEventListener('drops_update', (ev) => {
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data);
+        if (Array.isArray(parsed.droppedItems)) {
+          setWorld((prev) =>
+            prev && prev.name === worldName ? { ...prev, droppedItems: parsed.droppedItems } : prev,
+          );
+        }
+      } catch {
+        // ignore malformed frame
+      }
+    });
+
+    es.addEventListener('chat_history', (ev) => {
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data);
+        if (Array.isArray(parsed.messages)) {
+          setChatMessages(parsed.messages);
+        }
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener('chat', (ev) => {
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data);
+        const msg = parsed?.message as ChatMessage | undefined;
+        if (!msg) return;
+        setChatMessages((prev) =>
+          prev.some((m) => m.id === msg.id) ? prev : [...prev.slice(-60), msg],
+        );
+        if (msg.sender) {
+          setChatBubbles((prev) => ({
+            ...prev,
+            [msg.sender.toLowerCase()]: {
+              text: msg.kind === 'emote' ? `* ${msg.text}` : msg.text,
+              kind: msg.kind,
+              until: Date.now() + 5500,
+            },
+          }));
+        }
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener('whisper', (ev) => {
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data);
+        const msg = parsed?.message as ChatMessage | undefined;
+        if (!msg) return;
+        setChatMessages((prev) =>
+          prev.some((m) => m.id === msg.id) ? prev : [...prev.slice(-60), msg],
+        );
+        if (msg.sender && msg.sender.toLowerCase() !== player.username.toLowerCase()) {
+          setLastWhisperSender(msg.sender);
+          gameAudio.playPlace();
+        }
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener('super_broadcast', (ev) => {
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data);
+        const msg = parsed?.message as ChatMessage | undefined;
+        if (!msg) return;
+        setChatMessages((prev) =>
+          prev.some((m) => m.id === msg.id) ? prev : [...prev.slice(-60), msg],
+        );
+        setSuperBanner({
+          sender: msg.sender,
+          text: msg.text,
+          world: msg.world,
+          until: Date.now() + 7000,
+        });
+        gameAudio.playGem();
+      } catch {
+        // ignore
+      }
+    });
+
     return () => {
       es.close();
     };
-  }, [phase, world?.name, isOnline]);
+  }, [phase, world?.name, isOnline, player.username]);
 
   const handlePositionBroadcast = useCallback(
     (x: number, y: number, facing: 1 | -1) => {
@@ -372,7 +507,9 @@ export default function App() {
           trees: mutated.trees,
           owner: mutated.owner,
           worldLockPos: mutated.worldLockPos,
+          worldAccess: mutated.worldAccess,
           smallLocks: mutated.smallLocks,
+          theme: mutated.theme,
         }),
       })
         .then((res) => {
@@ -450,11 +587,343 @@ export default function App() {
     [handleUpdateProfile],
   );
 
-  // Hotbar items list (Fist + blocks/seeds/locks with quantity > 0)
+  const handleDropOrTrash = useCallback(
+    async (mode: 'drop' | 'trash', itemId: string, amount: number) => {
+      if (!world || itemId === 'fist' || itemId === 'wrench') {
+        showToast('You cannot drop or trash that tool.', 'warn');
+        return;
+      }
+      const owned = player.inventory[itemId] || 0;
+      const qty = Math.max(1, Math.min(owned, Math.floor(amount)));
+      if (owned <= 0 || qty <= 0) {
+        showToast('You do not have enough of that item.', 'warn');
+        return;
+      }
+
+      const itemName = ITEMS[itemId]?.name || itemId;
+
+      if (mode === 'trash') {
+        handleUpdateProfile((prev) => ({
+          ...prev,
+          inventory: {
+            ...prev.inventory,
+            [itemId]: Math.max(0, (prev.inventory[itemId] || 0) - qty),
+          },
+        }));
+        gameAudio.playBreak();
+        showToast(`Trashed ${qty}x ${itemName}.`, 'info');
+        appendSystemChat(`Trashed ${qty}x ${itemName}.`);
+        return;
+      }
+
+      try {
+        const pos = playerPosRef.current;
+        const dropX = pos.x + 12 + pos.facing * 44;
+        const dropY = pos.y + 18;
+        const res = await fetch(`/api/worlds/${encodeURIComponent(world.name)}/drop`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            clientId: clientIdRef.current,
+            username: player.username,
+            itemId,
+            count: qty,
+            x: dropX,
+            y: dropY,
+          }),
+        });
+        if (!res.ok) throw new Error('Drop failed');
+        const data = await res.json();
+        handleUpdateProfile((prev) => ({
+          ...prev,
+          inventory: {
+            ...prev.inventory,
+            [itemId]: Math.max(0, (prev.inventory[itemId] || 0) - qty),
+          },
+        }));
+        if (Array.isArray(data.droppedItems)) {
+          setWorld((prev) => (prev ? { ...prev, droppedItems: data.droppedItems } : prev));
+        }
+        gameAudio.playPlace();
+        showToast(`Dropped ${qty}x ${itemName}.`, 'good');
+      } catch {
+        showToast('Could not drop item right now.', 'warn');
+      }
+    },
+    [appendSystemChat, handleUpdateProfile, player.inventory, player.username, showToast, world],
+  );
+
+  const handlePickupWorldDrop = useCallback(
+    async (dropId: string) => {
+      if (!world?.name) return;
+      try {
+        const res = await fetch(`/api/worlds/${encodeURIComponent(world.name)}/pickup`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            clientId: clientIdRef.current,
+            dropId,
+          }),
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        const picked = data?.picked;
+        if (picked?.itemId && picked?.count > 0) {
+          handleUpdateProfile((prev) => ({
+            ...prev,
+            inventory: {
+              ...prev.inventory,
+              [picked.itemId]: (prev.inventory[picked.itemId] || 0) + picked.count,
+            },
+          }));
+          if (Array.isArray(data.droppedItems)) {
+            setWorld((prev) => (prev ? { ...prev, droppedItems: data.droppedItems } : prev));
+          }
+          gameAudio.playPlace();
+          showToast(`Picked up ${picked.count}x ${ITEMS[picked.itemId]?.name || picked.itemId}!`, 'good');
+        }
+      } catch {
+        // ignore transient errors
+      }
+    },
+    [handleUpdateProfile, showToast, world?.name],
+  );
+
+  const handleUpdateWorldSettings = useCallback(
+    (updater: (prev: WorldData) => WorldData) => {
+      setWorld((prev) => {
+        if (!prev) return prev;
+        const updated = updater(prev);
+        handleWorldMutated(updated);
+        return updated;
+      });
+    },
+    [handleWorldMutated],
+  );
+
+  const handleChatInput = useCallback(
+    async (rawText: string) => {
+      if (!world) return;
+      const trimmed = rawText.trim();
+      if (!trimmed) return;
+
+      if (trimmed.startsWith('/')) {
+        const spaceIdx = trimmed.indexOf(' ');
+        const cmd = (spaceIdx === -1 ? trimmed.slice(1) : trimmed.slice(1, spaceIdx)).toLowerCase();
+        const args = spaceIdx === -1 ? '' : trimmed.slice(spaceIdx + 1).trim();
+
+        if (cmd === 'help' || cmd === '?') {
+          appendSystemChat(
+            'Commands: /warp <world>, /who, /msg <name> <text>, /r <text>, /me <action>, /sb <text>, /dance, /wave, /cheer, /laugh, /cry, /afk, /love, /drop [qty], /trash [qty], /find <item>, /gems, /spawn, /clear',
+          );
+          return;
+        }
+        if (cmd === 'clear') {
+          setChatMessages([]);
+          return;
+        }
+        if (cmd === 'gems') {
+          appendSystemChat(`You currently have ${player.gems} Gems.`);
+          return;
+        }
+        if (cmd === 'who' || cmd === 'online') {
+          const names = [player.username, ...remotePlayers.map((r) => r.username)];
+          appendSystemChat(`Players in ${world.name} (${names.length}): ${names.join(', ')}`);
+          return;
+        }
+        if (cmd === 'spawn' || cmd === 'respawn') {
+          handleRespawn();
+          appendSystemChat('Teleported back to the White Door.');
+          return;
+        }
+        if (cmd === 'warp' || cmd === 'go' || cmd === 'join') {
+          const dest = args.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18);
+          if (!dest) {
+            appendSystemChat('Usage: /warp <WORLD_NAME>');
+            return;
+          }
+          enterWorld(dest);
+          return;
+        }
+        if (cmd === 'drop' || cmd === 'trash') {
+          if (selectedItemId === 'fist' || selectedItemId === 'wrench') {
+            appendSystemChat(`Select a block, seed, or lock first to ${cmd} it.`);
+            return;
+          }
+          const owned = player.inventory[selectedItemId] || 0;
+          if (owned <= 0) {
+            appendSystemChat('You have none of that item left.');
+            return;
+          }
+          const qty = args.toLowerCase() === 'all' ? owned : Math.max(1, Math.min(owned, Number(args) || 1));
+          await handleDropOrTrash(cmd, selectedItemId, qty);
+          return;
+        }
+        if (cmd === 'find') {
+          const q = args.toLowerCase();
+          if (!q) {
+            appendSystemChat('Usage: /find <item name>');
+            return;
+          }
+          const matches = Object.values(ITEMS)
+            .filter((it) => it.name.toLowerCase().includes(q))
+            .slice(0, 5);
+          if (matches.length === 0) {
+            appendSystemChat(`No item found matching "${args}".`);
+            return;
+          }
+          for (const m of matches) {
+            const recipe = SPLICING_RECIPES.find((r) => r.resultSeed === m.id);
+            const spliceTip = recipe
+              ? ` (Splice: ${ITEMS[recipe.seedA]?.name} + ${ITEMS[recipe.seedB]?.name})`
+              : '';
+            appendSystemChat(`${m.name}: ${m.description}${spliceTip}`);
+          }
+          return;
+        }
+
+        const emotes: Record<string, string> = {
+          dance: 'breaks into a happy dance!',
+          wave: 'waves hello!',
+          cheer: 'cheers excitedly!',
+          laugh: 'laughs out loud!',
+          cry: 'sheds a blocky tear.',
+          afk: 'is away from keyboard.',
+          love: 'sends good vibes!',
+        };
+
+        if (cmd === 'me' || emotes[cmd]) {
+          const emoteText = cmd === 'me' ? args : emotes[cmd];
+          if (!emoteText) {
+            appendSystemChat('Usage: /me <action>');
+            return;
+          }
+          await fetch(`/api/worlds/${encodeURIComponent(world.name)}/chat`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              clientId: clientIdRef.current,
+              username: player.username,
+              kind: 'emote',
+              text: emoteText,
+            }),
+          }).catch(() => {});
+          return;
+        }
+
+        if (cmd === 'msg' || cmd === 'w' || cmd === 'tell' || cmd === 'pm' || cmd === 'r') {
+          let target = '';
+          let msgBody = '';
+          if (cmd === 'r') {
+            if (!lastWhisperSender) {
+              appendSystemChat('Nobody has whispered you yet.');
+              return;
+            }
+            target = lastWhisperSender;
+            msgBody = args;
+          } else {
+            const sp = args.indexOf(' ');
+            if (sp <= 0) {
+              appendSystemChat('Usage: /msg <username> <message>');
+              return;
+            }
+            target = args.slice(0, sp).trim();
+            msgBody = args.slice(sp + 1).trim();
+          }
+          if (!msgBody) {
+            appendSystemChat('Please type a message to send.');
+            return;
+          }
+          try {
+            const res = await fetch(`/api/worlds/${encodeURIComponent(world.name)}/chat`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                clientId: clientIdRef.current,
+                username: player.username,
+                kind: 'whisper',
+                target,
+                text: msgBody,
+              }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              appendSystemChat(data.error || `Player "${target}" is offline.`);
+            }
+          } catch {
+            appendSystemChat('Could not send whisper right now.');
+          }
+          return;
+        }
+
+        if (cmd === 'sb' || cmd === 'broadcast') {
+          if (!args) {
+            appendSystemChat('Usage: /sb <message> (50 Gems, free for studio founders)');
+            return;
+          }
+          const isFounder =
+            player.username.toLowerCase() === 'mailbox' ||
+            player.username.toLowerCase() === 'bitdawn';
+          if (!isFounder && player.gems < 50) {
+            appendSystemChat('Super Broadcast costs 50 Gems!');
+            return;
+          }
+          if (!isFounder) {
+            handleUpdateProfile((prev) => ({ ...prev, gems: Math.max(0, prev.gems - 50) }));
+          }
+          await fetch(`/api/worlds/${encodeURIComponent(world.name)}/chat`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              clientId: clientIdRef.current,
+              username: player.username,
+              kind: 'sb',
+              text: args,
+            }),
+          }).catch(() => {});
+          return;
+        }
+
+        appendSystemChat(`Unknown command "/${cmd}". Type /help for commands.`);
+        return;
+      }
+
+      // Regular world chat message
+      await fetch(`/api/worlds/${encodeURIComponent(world.name)}/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clientId: clientIdRef.current,
+          username: player.username,
+          kind: 'chat',
+          text: trimmed,
+        }),
+      }).catch(() => {});
+    },
+    [
+      appendSystemChat,
+      enterWorld,
+      handleDropOrTrash,
+      handleRespawn,
+      handleUpdateProfile,
+      lastWhisperSender,
+      player.gems,
+      player.inventory,
+      player.username,
+      remotePlayers,
+      selectedItemId,
+      world,
+    ],
+  );
+
+  // Hotbar items list (Fist + Wrench + blocks/seeds/locks with quantity > 0)
   const hotbarItems = useMemo(() => {
-    const list: Array<{ id: string; count: number }> = [{ id: 'fist', count: 1 }];
+    const list: Array<{ id: string; count: number }> = [
+      { id: 'fist', count: 1 },
+      { id: 'wrench', count: 1 },
+    ];
     for (const [id, count] of Object.entries(player.inventory)) {
-      if (id === 'fist' || count <= 0) continue;
+      if (id === 'fist' || id === 'wrench' || count <= 0) continue;
       const item = ITEMS[id];
       if (!item || item.category === 'wearable') continue;
       list.push({ id, count });
@@ -464,12 +933,16 @@ export default function App() {
 
   // Keep selected item valid if a stack runs out
   useEffect(() => {
-    if (selectedItemId !== 'fist' && (player.inventory[selectedItemId] || 0) <= 0) {
+    if (
+      selectedItemId !== 'fist' &&
+      selectedItemId !== 'wrench' &&
+      (player.inventory[selectedItemId] || 0) <= 0
+    ) {
       setSelectedItemId('fist');
     }
   }, [player.inventory, selectedItemId]);
 
-  // Global keyboard shortcuts during play (`1-9`, `Esc`, `B`, `R`)
+  // Global keyboard shortcuts during play (`1-9`, `Esc`, `B`, `R`, `I`, `Enter`)
   useEffect(() => {
     if (phase === 'TITLE_MENU') return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -480,7 +953,13 @@ export default function App() {
         return;
       }
       if (e.key === 'Escape') {
-        if (activeModal !== 'none') {
+        if (itemAction) {
+          setItemAction(null);
+        } else if (wrenchTarget) {
+          setWrenchTarget(null);
+        } else if (chatOpen) {
+          setChatOpen(false);
+        } else if (activeModal !== 'none') {
           setActiveModal('none');
         } else if (phase === 'PLAYING') {
           setPhase('PAUSED');
@@ -489,7 +968,12 @@ export default function App() {
         }
         return;
       }
-      if (phase === 'PLAYING' && activeModal === 'none') {
+      if (phase === 'PLAYING' && activeModal === 'none' && !wrenchTarget && !itemAction) {
+        if (e.key === 'Enter' || e.key.toLowerCase() === 't') {
+          e.preventDefault();
+          setChatOpen(true);
+          return;
+        }
         const digit = Number(e.key);
         if (digit >= 1 && digit <= 9 && hotbarItems[digit - 1]) {
           setSelectedItemId(hotbarItems[digit - 1].id);
@@ -499,12 +983,14 @@ export default function App() {
           setActiveModal('shop');
         } else if (e.key.toLowerCase() === 'r') {
           setActiveModal('recipes');
+        } else if (e.key.toLowerCase() === 'i') {
+          setActiveModal('bag');
         }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeModal, hotbarItems, phase]);
+  }, [activeModal, chatOpen, hotbarItems, itemAction, phase, wrenchTarget]);
 
   if (phase === 'TITLE_MENU' || !world) {
     return (
@@ -516,7 +1002,17 @@ export default function App() {
     );
   }
 
-  const isPausedOrModal = phase !== 'PLAYING' || activeModal !== 'none' || !isOnline;
+  const isPausedOrModal =
+    phase !== 'PLAYING' ||
+    activeModal !== 'none' ||
+    wrenchTarget !== null ||
+    itemAction !== null ||
+    !isOnline;
+
+  const canDropOrTrashSelected =
+    selectedItemId !== 'fist' &&
+    selectedItemId !== 'wrench' &&
+    (player.inventory[selectedItemId] || 0) > 0;
 
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-[#141926] select-none">
@@ -527,7 +1023,11 @@ export default function App() {
         selectedItemId={selectedItemId}
         paused={isPausedOrModal}
         remotePlayers={remotePlayers}
+        chatBubbles={chatBubbles}
+        playerPosRef={playerPosRef}
         onPositionBroadcast={handlePositionBroadcast}
+        onWrenchInspect={(target) => setWrenchTarget(target)}
+        onPickupWorldDrop={handlePickupWorldDrop}
         onUpdateProfile={handleUpdateProfile}
         onWorldMutated={handleWorldMutated}
         onToast={showToast}
@@ -537,64 +1037,76 @@ export default function App() {
 
       {/* Low-Occlusion HUD Overlay (pointer-events-none wrapper, no backdrop-filter) */}
       <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-3">
-        {/* Top Row: Left Stats Cluster & Right Action Cluster */}
+        {/* Top Row: Left Stats + Chat Cluster & Right Action Cluster */}
         <div className="flex items-start justify-between gap-3">
-          {/* Top-Left World & Status Cluster */}
-          <div className="pointer-events-auto flex flex-wrap items-center gap-3 px-3.5 py-2 bg-[#18181d]/92 border-2 border-[#3d3e47] rounded-[3px] shadow-md">
-            <div className="flex items-center gap-2">
-              <span className="text-sm sm:text-base font-bold text-[#f3e6b3] tracking-wide">
-                {world.name}
-              </span>
-              <span className="text-slate-500" aria-hidden="true">
-                ·
-              </span>
-              <span className="text-xs font-sans text-slate-300">
-                {world.owner ? `Locked: ${world.owner}` : 'Open World'}
-              </span>
-              <span className="text-slate-500" aria-hidden="true">
-                ·
-              </span>
-              <span className="text-xs font-mono tabular-nums text-emerald-300">
-                {remotePlayers.length + 1} online
-              </span>
-            </div>
+          <div className="flex flex-col items-start">
+            {/* Top-Left World & Status Cluster */}
+            <div className="pointer-events-auto flex flex-wrap items-center gap-3 px-3.5 py-2 bg-[#18181d]/92 border-2 border-[#3d3e47] rounded-[3px] shadow-md">
+              <div className="flex items-center gap-2">
+                <span className="text-sm sm:text-base font-bold text-[#f3e6b3] tracking-wide">
+                  {world.name}
+                </span>
+                <span className="text-slate-500" aria-hidden="true">
+                  ·
+                </span>
+                <span className="text-xs font-sans text-slate-300">
+                  {world.owner ? `Locked: ${world.owner}` : 'Open World'}
+                </span>
+                <span className="text-slate-500" aria-hidden="true">
+                  ·
+                </span>
+                <span className="text-xs font-mono tabular-nums text-emerald-300">
+                  {remotePlayers.length + 1} online
+                </span>
+              </div>
 
-            <span className="text-slate-600" aria-hidden="true">
-              |
-            </span>
+              <span className="text-slate-600" aria-hidden="true">
+                |
+              </span>
 
-            <div className="flex items-center gap-1.5" aria-label={`Health ${hp} of 3`}>
-              {[0, 1, 2].map((i) => (
-                <svg
-                  key={i}
-                  viewBox="0 0 20 20"
-                  className="w-4 h-4"
-                  fill={i < hp ? '#ef4444' : '#334155'}
-                >
-                  <path d="M10 17.5l-1.45-1.32C4.4 12.36 2 10.28 2 7.5 2 5.42 3.42 4 5.5 4c1.24 0 2.43.65 3.1 1.65L10 7.2l1.4-1.55C12.07 4.65 13.26 4 14.5 4 16.58 4 18 5.42 18 7.5c0 2.78-2.4 4.86-6.55 8.68L10 17.5z" />
+              <div className="flex items-center gap-1.5" aria-label={`Health ${hp} of 3`}>
+                {[0, 1, 2].map((i) => (
+                  <svg
+                    key={i}
+                    viewBox="0 0 20 20"
+                    className="w-4 h-4"
+                    fill={i < hp ? '#ef4444' : '#334155'}
+                  >
+                    <path d="M10 17.5l-1.45-1.32C4.4 12.36 2 10.28 2 7.5 2 5.42 3.42 4 5.5 4c1.24 0 2.43.65 3.1 1.65L10 7.2l1.4-1.55C12.07 4.65 13.26 4 14.5 4 16.58 4 18 5.42 18 7.5c0 2.78-2.4 4.86-6.55 8.68L10 17.5z" />
+                  </svg>
+                ))}
+                <span className="text-xs font-mono tabular-nums text-slate-200 ml-0.5">
+                  {hp}/3
+                </span>
+              </div>
+
+              <span className="text-slate-600" aria-hidden="true">
+                |
+              </span>
+
+              <div className="flex items-center gap-1.5">
+                <svg viewBox="0 0 16 16" className="w-4 h-4" fill="#10b981">
+                  <polygon points="8,1 14,8 8,15 2,8" />
                 </svg>
-              ))}
-              <span className="text-xs font-mono tabular-nums text-slate-200 ml-0.5">
-                {hp}/3
-              </span>
+                <span className="text-sm font-mono font-bold tabular-nums text-emerald-300">
+                  {player.gems}
+                </span>
+              </div>
             </div>
 
-            <span className="text-slate-600" aria-hidden="true">
-              |
-            </span>
-
-            <div className="flex items-center gap-1.5">
-              <svg viewBox="0 0 16 16" className="w-4 h-4" fill="#10b981">
-                <polygon points="8,1 14,8 8,15 2,8" />
-              </svg>
-              <span className="text-sm font-mono font-bold tabular-nums text-emerald-300">
-                {player.gems}
-              </span>
-            </div>
+            {/* Live World Chat & Commands Overlay */}
+            <ChatOverlay
+              messages={chatMessages}
+              chatOpen={chatOpen}
+              onSetChatOpen={setChatOpen}
+              onSendInput={handleChatInput}
+              prefillText={chatPrefill}
+              onClearPrefill={() => setChatPrefill(null)}
+            />
           </div>
 
           {/* Top-Right Compact Controls */}
-          <div className="pointer-events-auto flex items-center gap-1.5">
+          <div className="pointer-events-auto flex items-center gap-1.5 flex-wrap justify-end">
             <button
               type="button"
               onClick={() => {
@@ -604,6 +1116,13 @@ export default function App() {
               className="game-btn px-3 py-1.5 text-xs sm:text-sm font-bold rounded-[3px] cursor-pointer whitespace-nowrap"
             >
               Worlds
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveModal('bag')}
+              className="game-btn px-3 py-1.5 text-xs sm:text-sm font-bold rounded-[3px] cursor-pointer whitespace-nowrap"
+            >
+              Bag
             </button>
             <button
               type="button"
@@ -636,9 +1155,14 @@ export default function App() {
           </div>
         </div>
 
-        {/* Center-Top Floating Event Toast */}
-        {toast && (
-          <div className="self-center mt-2">
+        {/* Center-Top Super Broadcast & Event Toast */}
+        <div className="self-center flex flex-col items-center gap-1.5 mt-1">
+          {superBanner && (
+            <div className="px-4 py-1.5 rounded-[3px] border border-amber-400/80 bg-[#2b1f05]/95 text-amber-200 text-xs sm:text-sm font-bold shadow-lg">
+              Super Broadcast · {superBanner.sender}{superBanner.world ? ` @ ${superBanner.world}` : ''}: {superBanner.text}
+            </div>
+          )}
+          {toast && (
             <div
               role="status"
               className={`px-4 py-1.5 rounded-[3px] border text-sm font-semibold shadow-lg ${
@@ -651,10 +1175,10 @@ export default function App() {
             >
               {toast.msg}
             </div>
-          </div>
-        )}
+          )}
+        </div>
 
-        {/* Bottom-Center Hotbar */}
+        {/* Bottom-Center Hotbar + Drop/Trash Quick Actions */}
         <div className="self-center flex flex-col items-center gap-1.5">
           <div className="pointer-events-auto flex items-center gap-1.5 p-1.5 bg-[#18181d]/92 border-2 border-[#3d3e47] rounded-[3px] shadow-lg overflow-x-auto max-w-[95vw]">
             {hotbarItems.map((slot, idx) => {
@@ -686,6 +1210,10 @@ export default function App() {
                     <span className="text-lg leading-none" aria-hidden="true">
                       ✊
                     </span>
+                  ) : item.id === 'wrench' ? (
+                    <span className="text-lg leading-none" aria-hidden="true">
+                      🔧
+                    </span>
                   ) : (
                     <span
                       className="w-5 h-5 rounded-[2px] border border-black/60"
@@ -693,7 +1221,7 @@ export default function App() {
                     />
                   )}
 
-                  {item.id !== 'fist' && (
+                  {item.id !== 'fist' && item.id !== 'wrench' && (
                     <span className="absolute bottom-0.5 right-1 text-[11px] font-mono font-bold tabular-nums text-white pixel-shadow">
                       {slot.count}
                     </span>
@@ -701,9 +1229,28 @@ export default function App() {
                 </button>
               );
             })}
+
+            {canDropOrTrashSelected && (
+              <div className="flex flex-col gap-1 pl-1.5 border-l border-[#3d3e47] shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setItemAction({ mode: 'drop', itemId: selectedItemId })}
+                  className="game-btn px-2.5 py-0.5 text-[11px] font-bold rounded-[3px] cursor-pointer whitespace-nowrap"
+                >
+                  Drop
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setItemAction({ mode: 'trash', itemId: selectedItemId })}
+                  className="px-2.5 py-0.5 text-[11px] font-bold rounded-[3px] bg-rose-900/80 hover:bg-rose-800 border border-rose-950 text-rose-100 cursor-pointer whitespace-nowrap"
+                >
+                  Trash
+                </button>
+              </div>
+            )}
           </div>
-          <div className="text-xs font-sans text-slate-200/90 pixel-shadow">
-            Selected: <span className="font-semibold text-[#f3e6b3]">{ITEMS[selectedItemId]?.name}</span> · Left-Click Act · Right-Click / F Punch
+          <div className="text-xs font-sans text-slate-200/90 pixel-shadow text-center">
+            Selected: <span className="font-semibold text-[#f3e6b3]">{ITEMS[selectedItemId]?.name}</span> · Left-Click Act · Right-Click / F Punch · Enter Chat · I Bag
           </div>
         </div>
       </div>
@@ -731,6 +1278,39 @@ export default function App() {
         <SpliceModal
           discovered={player.discoveredSplices}
           onClose={() => setActiveModal('none')}
+        />
+      )}
+
+      {activeModal === 'bag' && (
+        <BackpackModal
+          player={player}
+          selectedItemId={selectedItemId}
+          onSelectItem={setSelectedItemId}
+          onToggleWearable={handleToggleWearable}
+          onOpenItemAction={(mode, itemId) => setItemAction({ mode, itemId })}
+          onClose={() => setActiveModal('none')}
+        />
+      )}
+
+      {wrenchTarget && (
+        <WrenchModal
+          target={wrenchTarget}
+          world={world}
+          currentUsername={player.username}
+          currentGems={player.gems}
+          onUpdateWorldSettings={handleUpdateWorldSettings}
+          onWhisperPlayer={(uname) => setChatPrefill(`/msg ${uname} `)}
+          onClose={() => setWrenchTarget(null)}
+        />
+      )}
+
+      {itemAction && (
+        <ItemActionModal
+          mode={itemAction.mode}
+          itemId={itemAction.itemId}
+          ownedCount={player.inventory[itemAction.itemId] || 0}
+          onConfirm={handleDropOrTrash}
+          onClose={() => setItemAction(null)}
         />
       )}
 
