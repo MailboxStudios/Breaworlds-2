@@ -16,6 +16,7 @@ import { gameAudio } from './game/audio';
 import {
   ChatMessage,
   GamePhase,
+  isCreatorMod,
   OverheadBubble,
   PlayerProfile,
   RemotePlayerState,
@@ -467,10 +468,55 @@ export default function App() {
       }
     });
 
+    es.addEventListener('force_kick', (ev) => {
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data);
+        if (parsed?.kind === 'ban') {
+          try {
+            localStorage.removeItem(AUTH_STORAGE_KEY);
+          } catch {
+            // ignore
+          }
+          setAuthToken(null);
+          setActiveModal('none');
+          setWrenchTarget(null);
+          setPhase('TITLE_MENU');
+          showToast(
+            `Banned by ${parsed.by || 'Mod'}${parsed.reason ? `: ${parsed.reason}` : ''}`,
+            'warn',
+          );
+          return;
+        }
+        const kickedWorld = typeof parsed?.world === 'string' ? parsed.world : worldName;
+        setActiveModal('none');
+        setWrenchTarget(null);
+        showToast(`Kicked from ${kickedWorld} by ${parsed?.by || 'player'}.`, 'warn');
+        if (kickedWorld !== 'START') {
+          enterWorld('START');
+        } else {
+          setPhase('TITLE_MENU');
+        }
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener('force_kill', (ev) => {
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data);
+        setRespawnCounter((c) => c + 1);
+        setHp(3);
+        setPhase('PLAYING');
+        showToast(`Mod ${parsed?.by || 'Staff'} zapped you back to the White Door!`, 'warn');
+      } catch {
+        // ignore
+      }
+    });
+
     return () => {
       es.close();
     };
-  }, [phase, world?.name, isOnline, player.username]);
+  }, [enterWorld, phase, world?.name, isOnline, player.username, showToast]);
 
   const handlePositionBroadcast = useCallback(
     (x: number, y: number, facing: 1 | -1) => {
@@ -493,33 +539,43 @@ export default function App() {
     [world?.name, isOnline, player.username, player.wearables],
   );
 
-  const handleWorldMutated = useCallback((mutated: WorldData) => {
-    setWorld(mutated);
-    if (worldSaveTimerRef.current) window.clearTimeout(worldSaveTimerRef.current);
-    worldSaveTimerRef.current = window.setTimeout(() => {
-      fetch(`/api/worlds/${encodeURIComponent(mutated.name)}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          clientId: clientIdRef.current,
-          tiles: mutated.tiles,
-          bgTiles: mutated.bgTiles,
-          trees: mutated.trees,
-          owner: mutated.owner,
-          worldLockPos: mutated.worldLockPos,
-          worldAccess: mutated.worldAccess,
-          smallLocks: mutated.smallLocks,
-          theme: mutated.theme,
-        }),
-      })
-        .then((res) => {
-          if (!res.ok) setIsOnline(false);
+  const handleWorldMutated = useCallback(
+    (mutated: WorldData) => {
+      setWorld(mutated);
+      if (worldSaveTimerRef.current) window.clearTimeout(worldSaveTimerRef.current);
+      worldSaveTimerRef.current = window.setTimeout(() => {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (authToken) headers.Authorization = `Bearer ${authToken}`;
+        fetch(`/api/worlds/${encodeURIComponent(mutated.name)}`, {
+          method: 'PUT',
+          headers,
+          body: JSON.stringify({
+            clientId: clientIdRef.current,
+            tiles: mutated.tiles,
+            bgTiles: mutated.bgTiles,
+            trees: mutated.trees,
+            owner: mutated.owner,
+            worldLockPos: mutated.worldLockPos,
+            worldLockId: mutated.worldLockId,
+            worldAccess: mutated.worldAccess,
+            smallLocks: mutated.smallLocks,
+            theme: mutated.theme,
+          }),
         })
-        .catch(() => {
-          setIsOnline(false);
-        });
-    }, 450);
-  }, []);
+          .then((res) => {
+            if (res.status === 403) {
+              showToast('Protected by an Invisible Lock!', 'warn');
+            } else if (!res.ok) {
+              setIsOnline(false);
+            }
+          })
+          .catch(() => {
+            setIsOnline(false);
+          });
+      }, 450);
+    },
+    [authToken, showToast],
+  );
 
   const handleHealthChange = useCallback(
     (newHp: number) => {
@@ -710,11 +766,154 @@ export default function App() {
     [handleWorldMutated],
   );
 
+  const handleConfigureVending = useCallback(
+    async (
+      tx: number,
+      ty: number,
+      payload: { action: 'stock' | 'withdraw'; itemId?: string; addStock?: number; priceGems?: number },
+    ) => {
+      if (!world) return;
+      try {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (authToken) headers.Authorization = `Bearer ${authToken}`;
+        const res = await fetch(`/api/worlds/${encodeURIComponent(world.name)}/vending/configure`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            username: player.username,
+            tx,
+            ty,
+            ...payload,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || 'Could not update vending machine.', 'warn');
+          return;
+        }
+        if (data.world) setWorld(data.world);
+        if (data.player) {
+          handleUpdateProfile(() => data.player);
+        } else if (payload.action === 'withdraw' && data.returnedItemId && data.returnedCount) {
+          handleUpdateProfile((prev) => ({
+            ...prev,
+            inventory: {
+              ...prev.inventory,
+              [data.returnedItemId]: (prev.inventory[data.returnedItemId] || 0) + data.returnedCount,
+            },
+          }));
+        } else if (payload.action === 'stock' && payload.itemId && (payload.addStock || 0) > 0) {
+          const itemId = payload.itemId;
+          const addQty = payload.addStock || 0;
+          handleUpdateProfile((prev) => ({
+            ...prev,
+            inventory: {
+              ...prev.inventory,
+              [itemId]: Math.max(0, (prev.inventory[itemId] || 0) - addQty),
+            },
+          }));
+        }
+        gameAudio.playPlace();
+        showToast(
+          payload.action === 'withdraw' ? 'Withdrew vending stock!' : 'Updated vending stock!',
+          'good',
+        );
+      } catch {
+        showToast('Could not reach vending server.', 'warn');
+      }
+    },
+    [authToken, handleUpdateProfile, player.username, showToast, world],
+  );
+
+  const handleBuyVending = useCallback(
+    async (tx: number, ty: number, qty: number) => {
+      if (!world) return;
+      const vend = world.vendingMachines?.[`${tx},${ty}`];
+      if (!vend || !vend.itemId || vend.stock < qty) {
+        showToast('Not enough stock in this vending machine.', 'warn');
+        return;
+      }
+      const totalCost = vend.priceGems * qty;
+      if (player.gems < totalCost) {
+        showToast(`Need ${totalCost} Gems!`, 'warn');
+        return;
+      }
+      try {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (authToken) headers.Authorization = `Bearer ${authToken}`;
+        const res = await fetch(`/api/worlds/${encodeURIComponent(world.name)}/vending/buy`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            username: player.username,
+            tx,
+            ty,
+            qty,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || 'Vending purchase failed.', 'warn');
+          return;
+        }
+        if (data.world) setWorld(data.world);
+        if (data.player) {
+          handleUpdateProfile(() => data.player);
+        } else {
+          handleUpdateProfile((prev) => ({
+            ...prev,
+            gems: Math.max(0, prev.gems - (data.totalCost || totalCost)),
+            inventory: {
+              ...prev.inventory,
+              [data.itemId]: (prev.inventory[data.itemId] || 0) + (data.qty || qty),
+            },
+          }));
+        }
+        gameAudio.playGem();
+        showToast(`Bought ${qty}x ${ITEMS[data.itemId]?.name || data.itemId}!`, 'good');
+      } catch {
+        showToast('Could not complete vending purchase.', 'warn');
+      }
+    },
+    [authToken, handleUpdateProfile, player.gems, player.username, showToast, world],
+  );
+
+  const handleSaveSign = useCallback(
+    async (tx: number, ty: number, text: string) => {
+      if (!world) return;
+      try {
+        const res = await fetch(`/api/worlds/${encodeURIComponent(world.name)}/sign`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tx, ty, text }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || 'Could not save sign text.', 'warn');
+          return;
+        }
+        if (data.world) setWorld(data.world);
+        gameAudio.playPlace();
+        showToast('Updated sign text!', 'good');
+      } catch {
+        showToast('Could not save sign text right now.', 'warn');
+      }
+    },
+    [showToast, world],
+  );
+
   const handleChatInput = useCallback(
     async (rawText: string) => {
       if (!world) return;
       const trimmed = rawText.trim();
       if (!trimmed) return;
+
+      const isMod =
+        Boolean(authToken) &&
+        (player.username.toLowerCase() === 'mailbox' || player.username.toLowerCase() === 'bitdawn');
+
+      const authHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (authToken) authHeaders.Authorization = `Bearer ${authToken}`;
 
       if (trimmed.startsWith('/')) {
         const spaceIdx = trimmed.indexOf(' ');
@@ -722,9 +921,12 @@ export default function App() {
         const args = spaceIdx === -1 ? '' : trimmed.slice(spaceIdx + 1).trim();
 
         if (cmd === 'help' || cmd === '?') {
-          appendSystemChat(
-            'Commands: /warp <world>, /who, /msg <name> <text>, /r <text>, /me <action>, /sb <text>, /dance, /wave, /cheer, /laugh, /cry, /afk, /love, /drop [qty], /trash [qty], /find <item>, /gems, /spawn, /clear',
-          );
+          const baseCmds =
+            '/warp <world>, /who, /kick <name>, /msg <name> <text>, /r <text>, /me <action>, /sb <text>, /dance, /wave, /cheer, /laugh, /cry, /afk, /love, /drop [qty], /trash [qty], /gems, /spawn, /clear';
+          const modCmds = isMod
+            ? ' | Mod: /find <item> [qty], /ban <name> [reason], /unban <name>, /mute <name> [mins], /unmute <name>, /kill <name>'
+            : '';
+          appendSystemChat(`Commands: ${baseCmds}${modCmds}`);
           return;
         }
         if (cmd === 'clear') {
@@ -732,7 +934,7 @@ export default function App() {
           return;
         }
         if (cmd === 'gems') {
-          appendSystemChat(`You currently have ${player.gems} Gems.`);
+          appendSystemChat(`You currently have ${player.gems.toLocaleString()} Gems.`);
           return;
         }
         if (cmd === 'who' || cmd === 'online') {
@@ -768,25 +970,132 @@ export default function App() {
           await handleDropOrTrash(cmd, selectedItemId, qty);
           return;
         }
+
+        if (cmd === 'kick') {
+          const target = args.split(/\s+/)[0]?.trim();
+          if (!target) {
+            appendSystemChat('Usage: /kick <username>');
+            return;
+          }
+          try {
+            const res = await fetch(`/api/worlds/${encodeURIComponent(world.name)}/kick`, {
+              method: 'POST',
+              headers: authHeaders,
+              body: JSON.stringify({
+                username: player.username,
+                target,
+              }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              appendSystemChat(data.error || `Could not kick ${target}.`);
+            } else {
+              showToast(data.message || `Kicked ${target}!`, 'good');
+            }
+          } catch {
+            appendSystemChat('Could not process /kick right now.');
+          }
+          return;
+        }
+
         if (cmd === 'find') {
-          const q = args.toLowerCase();
-          if (!q) {
-            appendSystemChat('Usage: /find <item name>');
+          if (!isMod) {
+            appendSystemChat('Only Studio Mods (Mailbox / Bitdawn) can use /find.');
             return;
           }
-          const matches = Object.values(ITEMS)
-            .filter((it) => it.name.toLowerCase().includes(q))
-            .slice(0, 5);
+          if (!args) {
+            appendSystemChat('Usage: /find <item name> [qty]');
+            return;
+          }
+          const tokens = args.split(/\s+/);
+          let qty = 1;
+          let queryStr = args;
+          const lastNum = Number(tokens[tokens.length - 1]);
+          if (tokens.length > 1 && Number.isFinite(lastNum) && lastNum >= 1) {
+            qty = Math.min(200, Math.floor(lastNum));
+            queryStr = tokens.slice(0, -1).join(' ');
+          }
+          const q = queryStr.trim().toLowerCase();
+          const matches = Object.values(ITEMS).filter((it) => {
+            if (it.id === 'fist' || it.id === 'wrench') return false;
+            if (it.name.toLowerCase().includes(q) || it.id.toLowerCase().includes(q)) return true;
+            return Boolean(it.searchAliases?.some((al) => al.toLowerCase().includes(q)));
+          });
           if (matches.length === 0) {
-            appendSystemChat(`No item found matching "${args}".`);
+            appendSystemChat(`No item found matching "${queryStr}".`);
             return;
           }
-          for (const m of matches) {
-            const recipe = SPLICING_RECIPES.find((r) => r.resultSeed === m.id);
-            const spliceTip = recipe
-              ? ` (Splice: ${ITEMS[recipe.seedA]?.name} + ${ITEMS[recipe.seedB]?.name})`
-              : '';
-            appendSystemChat(`${m.name}: ${m.description}${spliceTip}`);
+          const top = matches[0];
+          try {
+            const res = await fetch('/api/mod/find', {
+              method: 'POST',
+              headers: authHeaders,
+              body: JSON.stringify({ itemId: top.id, count: qty }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              appendSystemChat(data.error || 'Could not grant item.');
+              return;
+            }
+            if (data.player) {
+              handleUpdateProfile(() => data.player);
+            }
+            if (top.category !== 'wearable') {
+              setSelectedItemId(top.id);
+            }
+            gameAudio.playGem();
+            const also = matches
+              .slice(1, 7)
+              .map((m) => m.name)
+              .join(', ');
+            appendSystemChat(
+              `[MOD /find] Granted ${qty}x ${top.name}!${also ? ` Other matches: ${also}` : ''}`,
+            );
+            showToast(`Found ${qty}x ${top.name}!`, 'good');
+          } catch {
+            appendSystemChat('Failed to reach /find service.');
+          }
+          return;
+        }
+
+        if (cmd === 'ban' || cmd === 'unban' || cmd === 'mute' || cmd === 'unmute' || cmd === 'kill') {
+          if (!isMod) {
+            appendSystemChat(`Only Studio Mods (Mailbox / Bitdawn) can use /${cmd}.`);
+            return;
+          }
+          const sp = args.indexOf(' ');
+          const target = (sp === -1 ? args : args.slice(0, sp)).trim();
+          const extra = sp === -1 ? '' : args.slice(sp + 1).trim();
+          if (!target) {
+            appendSystemChat(
+              cmd === 'ban'
+                ? 'Usage: /ban <username> [reason]'
+                : cmd === 'mute'
+                ? 'Usage: /mute <username> [minutes]'
+                : `Usage: /${cmd} <username>`,
+            );
+            return;
+          }
+          try {
+            const res = await fetch('/api/mod/command', {
+              method: 'POST',
+              headers: authHeaders,
+              body: JSON.stringify({
+                command: cmd,
+                target,
+                worldName: world.name,
+                reason: cmd === 'ban' ? extra : undefined,
+                minutes: cmd === 'mute' ? Number(extra) || 10 : undefined,
+              }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              appendSystemChat(data.error || `Mod command /${cmd} failed.`);
+            } else {
+              showToast(data.message || `Executed /${cmd} on ${target}.`, 'good');
+            }
+          } catch {
+            appendSystemChat(`Could not execute /${cmd} right now.`);
           }
           return;
         }
@@ -807,16 +1116,20 @@ export default function App() {
             appendSystemChat('Usage: /me <action>');
             return;
           }
-          await fetch(`/api/worlds/${encodeURIComponent(world.name)}/chat`, {
+          const res = await fetch(`/api/worlds/${encodeURIComponent(world.name)}/chat`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: authHeaders,
             body: JSON.stringify({
               clientId: clientIdRef.current,
               username: player.username,
               kind: 'emote',
               text: emoteText,
             }),
-          }).catch(() => {});
+          }).catch(() => null);
+          if (res && !res.ok) {
+            const data = await res.json().catch(() => ({}));
+            if (data.error) appendSystemChat(data.error);
+          }
           return;
         }
 
@@ -846,7 +1159,7 @@ export default function App() {
           try {
             const res = await fetch(`/api/worlds/${encodeURIComponent(world.name)}/chat`, {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: authHeaders,
               body: JSON.stringify({
                 clientId: clientIdRef.current,
                 username: player.username,
@@ -877,19 +1190,28 @@ export default function App() {
             appendSystemChat('Super Broadcast costs 50 Gems!');
             return;
           }
-          if (!isFounder) {
-            handleUpdateProfile((prev) => ({ ...prev, gems: Math.max(0, prev.gems - 50) }));
+          try {
+            const res = await fetch(`/api/worlds/${encodeURIComponent(world.name)}/chat`, {
+              method: 'POST',
+              headers: authHeaders,
+              body: JSON.stringify({
+                clientId: clientIdRef.current,
+                username: player.username,
+                kind: 'sb',
+                text: args,
+              }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              appendSystemChat(data.error || 'Could not send Super Broadcast.');
+              return;
+            }
+            if (!isFounder) {
+              handleUpdateProfile((prev) => ({ ...prev, gems: Math.max(0, prev.gems - 50) }));
+            }
+          } catch {
+            appendSystemChat('Could not send Super Broadcast right now.');
           }
-          await fetch(`/api/worlds/${encodeURIComponent(world.name)}/chat`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              clientId: clientIdRef.current,
-              username: player.username,
-              kind: 'sb',
-              text: args,
-            }),
-          }).catch(() => {});
           return;
         }
 
@@ -898,19 +1220,28 @@ export default function App() {
       }
 
       // Regular world chat message
-      await fetch(`/api/worlds/${encodeURIComponent(world.name)}/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          clientId: clientIdRef.current,
-          username: player.username,
-          kind: 'chat',
-          text: trimmed,
-        }),
-      }).catch(() => {});
+      try {
+        const res = await fetch(`/api/worlds/${encodeURIComponent(world.name)}/chat`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({
+            clientId: clientIdRef.current,
+            username: player.username,
+            kind: 'chat',
+            text: trimmed,
+          }),
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          if (data.error) appendSystemChat(data.error);
+        }
+      } catch {
+        appendSystemChat('Could not send message right now.');
+      }
     },
     [
       appendSystemChat,
+      authToken,
       enterWorld,
       handleDropOrTrash,
       handleRespawn,
@@ -921,11 +1252,12 @@ export default function App() {
       player.username,
       remotePlayers,
       selectedItemId,
+      showToast,
       world,
     ],
   );
 
-  // Hotbar items list (Fist + Wrench + blocks/seeds/locks with quantity > 0)
+  // Hotbar items list (Fist + Wrench + blocks/seeds/locks with quantity > 0, keeping selected item pinned)
   const hotbarItems = useMemo(() => {
     const list: Array<{ id: string; count: number }> = [
       { id: 'fist', count: 1 },
@@ -937,8 +1269,18 @@ export default function App() {
       if (!item || item.category === 'wearable') continue;
       list.push({ id, count });
     }
-    return list.slice(0, 10);
-  }, [player.inventory]);
+    const topTen = list.slice(0, 10);
+    if (
+      selectedItemId !== 'fist' &&
+      selectedItemId !== 'wrench' &&
+      (player.inventory[selectedItemId] || 0) > 0 &&
+      ITEMS[selectedItemId]?.category !== 'wearable' &&
+      !topTen.some((s) => s.id === selectedItemId)
+    ) {
+      topTen[9] = { id: selectedItemId, count: player.inventory[selectedItemId] };
+    }
+    return topTen;
+  }, [player.inventory, selectedItemId]);
 
   // Keep selected item valid if a stack runs out
   useEffect(() => {
@@ -1059,7 +1401,13 @@ export default function App() {
                   ·
                 </span>
                 <span className="text-xs font-sans text-slate-300">
-                  {world.owner ? `Locked: ${world.owner}` : 'Open World'}
+                  {world.invisibleLock
+                    ? world.owner === player.username || isCreatorMod(player.username)
+                      ? `Open World (Invisible Lock: ${world.owner})`
+                      : 'Open World'
+                    : world.owner
+                    ? `Locked: ${world.owner}`
+                    : 'Open World'}
                 </span>
                 <span className="text-slate-500" aria-hidden="true">
                   ·
@@ -1098,7 +1446,7 @@ export default function App() {
                   <polygon points="8,1 14,8 8,15 2,8" />
                 </svg>
                 <span className="text-sm font-mono font-bold tabular-nums text-emerald-300">
-                  {player.gems}
+                  {player.gems.toLocaleString()}
                 </span>
               </div>
             </div>
@@ -1223,6 +1571,14 @@ export default function App() {
                     <span className="text-lg leading-none" aria-hidden="true">
                       🔧
                     </span>
+                  ) : item.category === 'lock' ? (
+                    <span className="text-base leading-none" aria-hidden="true">
+                      🔒
+                    </span>
+                  ) : item.category === 'vending' ? (
+                    <span className="text-base leading-none" aria-hidden="true">
+                      🏪
+                    </span>
                   ) : (
                     <span
                       className="w-5 h-5 rounded-[2px] border border-black/60"
@@ -1305,10 +1661,13 @@ export default function App() {
         <WrenchModal
           target={wrenchTarget}
           world={world}
-          currentUsername={player.username}
-          currentGems={player.gems}
+          player={player}
           onUpdateWorldSettings={handleUpdateWorldSettings}
           onWhisperPlayer={(uname) => setChatPrefill(`/msg ${uname} `)}
+          onQuickCommand={handleChatInput}
+          onConfigureVending={handleConfigureVending}
+          onBuyVending={handleBuyVending}
+          onSaveSign={handleSaveSign}
           onClose={() => setWrenchTarget(null)}
         />
       )}
@@ -1347,7 +1706,7 @@ export default function App() {
           <div className="game-panel w-full max-w-sm p-6 text-center space-y-4">
             <h2 className="text-3xl font-bold text-rose-400">Knocked Out!</h2>
             <p className="text-sm text-slate-200 font-sans">
-              You took too much lava damage in <span className="font-bold text-[#f3e6b3]">{world.name}</span>.
+              You took too much hazard damage in <span className="font-bold text-[#f3e6b3]">{world.name}</span>.
             </p>
             <div className="flex flex-col gap-2">
               <button

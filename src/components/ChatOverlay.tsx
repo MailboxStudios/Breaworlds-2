@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ChatMessage } from '../game/types';
+import { ChatMessage, isCreatorMod } from '../game/types';
 
 interface ChatOverlayProps {
   messages: ChatMessage[];
@@ -72,6 +72,8 @@ export const ChatOverlay: React.FC<ChatOverlayProps> = ({
           }`}
         >
           {recentVisible.map((m) => {
+            const modSender = isCreatorMod(m.sender);
+            const modTarget = isCreatorMod(m.target);
             if (m.kind === 'system') {
               return (
                 <div key={m.id} className="text-[#f3e6b3] pixel-shadow break-words">
@@ -82,27 +84,45 @@ export const ChatOverlay: React.FC<ChatOverlayProps> = ({
             if (m.kind === 'sb') {
               return (
                 <div key={m.id} className="text-amber-300 font-semibold pixel-shadow break-words">
-                  [SB · {m.sender}{m.world ? ` @ ${m.world}` : ''}] {m.text}
+                  [SB ·{' '}
+                  <span className={modSender ? 'font-bold rainbow-name' : ''}>
+                    {modSender ? `[MOD] ${m.sender}` : m.sender}
+                  </span>
+                  {m.world ? ` @ ${m.world}` : ''}] {m.text}
                 </div>
               );
             }
             if (m.kind === 'whisper') {
               return (
                 <div key={m.id} className="text-fuchsia-300 pixel-shadow break-words">
-                  [Whisper {m.sender} → {m.target}] {m.text}
+                  [Whisper{' '}
+                  <span className={modSender ? 'font-bold rainbow-name' : ''}>
+                    {modSender ? `[MOD] ${m.sender}` : m.sender}
+                  </span>{' '}
+                  →{' '}
+                  <span className={modTarget ? 'font-bold rainbow-name' : ''}>
+                    {modTarget ? `[MOD] ${m.target}` : m.target}
+                  </span>
+                  ] {m.text}
                 </div>
               );
             }
             if (m.kind === 'emote') {
               return (
                 <div key={m.id} className="text-sky-300 italic pixel-shadow break-words">
-                  * {m.sender} {m.text}
+                  *{' '}
+                  <span className={modSender ? 'font-bold not-italic rainbow-name' : ''}>
+                    {modSender ? `[MOD] ${m.sender}` : m.sender}
+                  </span>{' '}
+                  {m.text}
                 </div>
               );
             }
             return (
               <div key={m.id} className="text-slate-100 pixel-shadow break-words">
-                <span className="font-bold text-[#93c5fd]">&lt;{m.sender}&gt;</span>{' '}
+                <span className={modSender ? 'font-bold rainbow-name' : 'font-bold text-[#93c5fd]'}>
+                  {modSender ? `[MOD] <${m.sender}>` : `<${m.sender}>`}
+                </span>{' '}
                 <span>{m.text}</span>
               </div>
             );

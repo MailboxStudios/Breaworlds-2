@@ -1,8 +1,14 @@
+import dotenv from 'dotenv';
+dotenv.config({ override: true });
 import express from 'express';
 import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import { fileURLToPath } from 'url';
+
+const execFileAsync = promisify(execFile);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -35,8 +41,18 @@ interface StoredAccount {
 }
 
 const STUDIO_GEM_BONUS_ACCOUNTS = new Set(['mailbox', 'bitdawn']);
-const STUDIO_GEM_BONUS_AMOUNT = 100000;
+const STUDIO_GEM_BONUS_AMOUNT = 1000000;
 const STARTER_GEMS = 200;
+const INVISIBLE_OWNED_WORLDS: Record<string, 'Mailbox' | 'Bitdawn'> = {
+  MAILBOX: 'Mailbox',
+  WINTER: 'Mailbox',
+  FARM: 'Mailbox',
+  PARKOUR: 'Mailbox',
+  BREAWORLDS: 'Bitdawn',
+  START: 'Bitdawn',
+  TUTORIAL: 'Bitdawn',
+  BITDAWN: 'Bitdawn',
+};
 
 function getStudioPasswordFromEnv(key: string): string | null {
   if (key === 'mailbox') {
@@ -68,6 +84,13 @@ interface WorldDropItem {
   droppedAt: number;
 }
 
+interface VendingMachineData {
+  owner: string;
+  itemId: string | null;
+  stock: number;
+  priceGems: number;
+}
+
 interface StoredWorld {
   name: string;
   width: number;
@@ -77,19 +100,45 @@ interface StoredWorld {
   trees: PlantedTree[];
   owner: string | null;
   worldLockPos: { x: number; y: number } | null;
+  worldLockId?: string | null;
+  invisibleLock?: boolean;
   worldAccess?: string[];
-  smallLocks: Array<{ x: number; y: number; owner: string; access?: string[] }>;
+  smallLocks: Array<{
+    x: number;
+    y: number;
+    owner: string;
+    access?: string[];
+    lockId?: string;
+    radius?: number;
+  }>;
   droppedItems?: WorldDropItem[];
+  vendingMachines?: Record<string, VendingMachineData>;
+  signs?: Record<string, string>;
   spawnX: number;
   spawnY: number;
   theme: 'winter' | 'meadow' | 'cavern' | 'sky';
   updatedAt: string;
 }
 
+interface BannedUserRecord {
+  username: string;
+  reason: string;
+  bannedBy: string;
+  bannedAt: number;
+}
+
+interface MutedUserRecord {
+  username: string;
+  until: number;
+  mutedBy: string;
+}
+
 interface StoreData {
   accounts: Record<string, StoredAccount>;
   sessions: Record<string, string>;
   worlds: Record<string, StoredWorld>;
+  bannedUsers?: Record<string, BannedUserRecord>;
+  mutedUsers?: Record<string, MutedUserRecord>;
 }
 
 const WORLD_WIDTH = 60;
@@ -118,14 +167,20 @@ function createInitialWorld(rawName: string): StoredWorld {
   const bgTiles = new Array<string>(WORLD_WIDTH * WORLD_HEIGHT).fill('none');
   const trees: PlantedTree[] = [];
 
-  const isWinter = name === 'WINTER' || name === 'START' || name.includes('SNOW') || name.includes('ICE');
+  const isWinter =
+    name === 'WINTER' ||
+    name === 'START' ||
+    name === 'MAILBOX' ||
+    name.includes('SNOW') ||
+    name.includes('ICE');
   const isParkour = name === 'PARKOUR';
   const isFarm = name === 'FARM';
   const isTrade = name === 'TRADE';
+  const isSky = isParkour || name === 'BITDAWN' || name === 'BREAWORLDS';
 
   const theme: StoredWorld['theme'] = isWinter
     ? 'winter'
-    : isParkour
+    : isSky
     ? 'sky'
     : isTrade
     ? 'cavern'
@@ -267,6 +322,7 @@ function createInitialWorld(rawName: string): StoredWorld {
     tiles[(surfaceY - 4) * WORLD_WIDTH + 40] = isWinter ? 'ice_block' : 'brick_block';
   }
 
+  const invisibleOwner = INVISIBLE_OWNED_WORLDS[name] || null;
   return {
     name,
     width: WORLD_WIDTH,
@@ -274,11 +330,14 @@ function createInitialWorld(rawName: string): StoredWorld {
     tiles,
     bgTiles,
     trees,
-    owner: name === 'START' || name === 'TRADE' ? 'Bitdawn' : null,
-    worldLockPos:
-      name === 'START' || name === 'TRADE'
-        ? { x: spawnX + 2, y: surfaceY - 1 }
-        : null,
+    owner: invisibleOwner || (name === 'TRADE' ? 'Bitdawn' : null),
+    worldLockPos: invisibleOwner
+      ? null
+      : name === 'TRADE'
+      ? { x: spawnX + 2, y: surfaceY - 1 }
+      : null,
+    worldLockId: null,
+    invisibleLock: Boolean(invisibleOwner),
     smallLocks: [],
     spawnX,
     spawnY,
@@ -291,6 +350,8 @@ let store: StoreData = {
   accounts: {},
   sessions: {},
   worlds: {},
+  bannedUsers: {},
+  mutedUsers: {},
 };
 
 async function loadStore(): Promise<void> {
@@ -302,21 +363,47 @@ async function loadStore(): Promise<void> {
       accounts: parsed.accounts || {},
       sessions: parsed.sessions || {},
       worlds: parsed.worlds || {},
+      bannedUsers: parsed.bannedUsers || {},
+      mutedUsers: parsed.mutedUsers || {},
     };
   } catch {
     store = {
       accounts: {},
       sessions: {},
       worlds: {},
+      bannedUsers: {},
+      mutedUsers: {},
     };
   }
 
-  const starterNames = ['START', 'WINTER', 'FARM', 'TRADE', 'PARKOUR'];
+  const starterNames = [
+    'START',
+    'WINTER',
+    'FARM',
+    'TRADE',
+    'PARKOUR',
+    'MAILBOX',
+    'BREAWORLDS',
+    'TUTORIAL',
+    'BITDAWN',
+  ];
   let dirty = false;
   for (const w of starterNames) {
     if (!store.worlds[w]) {
       store.worlds[w] = createInitialWorld(w);
       dirty = true;
+    }
+  }
+  for (const [wName, studioOwner] of Object.entries(INVISIBLE_OWNED_WORLDS)) {
+    const w = store.worlds[wName];
+    if (w) {
+      if (w.owner !== studioOwner || !w.invisibleLock || w.worldLockPos !== null) {
+        w.owner = studioOwner;
+        w.invisibleLock = true;
+        w.worldLockPos = null;
+        w.worldLockId = null;
+        dirty = true;
+      }
     }
   }
   for (const key of STUDIO_GEM_BONUS_ACCOUNTS) {
@@ -344,7 +431,7 @@ async function loadStore(): Promise<void> {
       store.accounts[key] = acc;
       dirty = true;
     } else {
-      if (!acc.studioGemBonusApplied) {
+      if (!acc.studioGemBonusApplied || (acc.profile.gems || 0) < STUDIO_GEM_BONUS_AMOUNT) {
         acc.profile.gems = Math.max(acc.profile.gems || 0, STUDIO_GEM_BONUS_AMOUNT);
         acc.studioGemBonusApplied = true;
         dirty = true;
@@ -382,6 +469,11 @@ function getAuthAccount(req: express.Request): StoredAccount | null {
   const key = store.sessions[token];
   if (!key) return null;
   return store.accounts[key] || null;
+}
+
+function isModAccount(account: StoredAccount | null): boolean {
+  if (!account) return false;
+  return STUDIO_GEM_BONUS_ACCOUNTS.has(account.username.toLowerCase());
 }
 
 async function startServer() {
@@ -424,8 +516,13 @@ async function startServer() {
       return;
     }
 
+    const trimmedPassword = passwordRaw.trim();
+    const generatedPassword =
+      trimmedPassword.length >= 4 ? null : `BW-${crypto.randomBytes(5).toString('hex')}`;
+    const effectivePassword = generatedPassword ?? trimmedPassword;
+
     const salt = crypto.randomBytes(16).toString('hex');
-    const passwordHash = passwordRaw.length >= 4 ? hashPassword(passwordRaw, salt) : null;
+    const passwordHash = hashPassword(effectivePassword, salt);
 
     const profile: PlayerProfile = {
       username: usernameRaw,
@@ -450,8 +547,11 @@ async function startServer() {
     await saveStore();
 
     res.status(201).json({
-      message: `Account "${usernameRaw}" created! Ready to enter Breaworlds 2.`,
+      message: generatedPassword
+        ? `Account "${usernameRaw}" created! Save your random password token: ${generatedPassword}`
+        : `Account "${usernameRaw}" created! Ready to enter Breaworlds 2.`,
       username: usernameRaw,
+      generatedPassword,
       accessToken,
       player: profile,
     });
@@ -467,6 +567,13 @@ async function startServer() {
     }
 
     const key = usernameRaw.toLowerCase();
+    const ban = store.bannedUsers?.[key];
+    if (ban) {
+      res.status(403).json({
+        error: `Account is banned by ${ban.bannedBy}: ${ban.reason}`,
+      });
+      return;
+    }
     const account = store.accounts[key];
     if (!account) {
       res.status(401).json({ error: 'Account not found. Register a new account first.' });
@@ -492,8 +599,10 @@ async function startServer() {
         return;
       }
     } else if (account.passwordHash === null) {
-      // First-time password binding if registered from email-only portal flow
-      account.passwordHash = hashPassword(passwordRaw, account.salt);
+      res.status(401).json({
+        error: 'This account does not have a password set yet. Use Recover to generate a new password token.',
+      });
+      return;
     } else {
       const candidate = hashPassword(passwordRaw, account.salt);
       const valid = crypto.timingSafeEqual(
@@ -524,8 +633,8 @@ async function startServer() {
     }
     const found = Object.values(store.accounts).find((acc) => acc.email === emailRaw);
     if (found && !STUDIO_GEM_BONUS_ACCOUNTS.has(found.username.toLowerCase())) {
-      // Allow immediate password reset on next login for regular accounts
-      found.passwordHash = null;
+      const recoveryToken = `BW-${crypto.randomBytes(5).toString('hex')}`;
+      found.passwordHash = hashPassword(recoveryToken, found.salt);
       await saveStore();
     }
     res.json({
@@ -656,8 +765,8 @@ async function startServer() {
     const list = Object.values(store.worlds).map((w) => ({
       name: w.name,
       theme: w.theme,
-      owner: w.owner,
-      locked: Boolean(w.worldLockPos),
+      owner: w.invisibleLock ? null : w.owner,
+      locked: w.invisibleLock ? false : Boolean(w.worldLockPos),
       onlineCount: pruneAndGetPlayers(w.name).length,
       updatedAt: w.updatedAt,
     }));
@@ -692,6 +801,18 @@ async function startServer() {
       worldSubscribers.set(clean, new Set());
     }
     const sub: StreamSubscriber = { clientId, username, worldName: clean, res };
+    const ban = store.bannedUsers?.[username.toLowerCase()];
+    if (ban) {
+      res.write(
+        `event: force_kick\ndata: ${JSON.stringify({
+          kind: 'ban',
+          by: ban.bannedBy,
+          reason: ban.reason,
+        })}\n\n`,
+      );
+      res.end();
+      return;
+    }
     worldSubscribers.get(clean)!.add(sub);
 
     res.write(`event: players\ndata: ${JSON.stringify({ players: pruneAndGetPlayers(clean) })}\n\n`);
@@ -738,6 +859,10 @@ async function startServer() {
       res.status(400).json({ error: 'Missing clientId' });
       return;
     }
+    if (store.bannedUsers?.[username.toLowerCase()]) {
+      res.status(403).json({ error: 'Banned' });
+      return;
+    }
 
     if (!worldPlayers.has(clean)) {
       worldPlayers.set(clean, new Map());
@@ -760,7 +885,8 @@ async function startServer() {
     const raw = req.params.name || 'START';
     const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
     const clientId = typeof req.body?.clientId === 'string' ? req.body.clientId.slice(0, 64) : '';
-    const username = typeof req.body?.username === 'string' ? req.body.username.trim().slice(0, 24) : 'Player';
+    const authAcc = getAuthAccount(req);
+    const username = authAcc?.username || (typeof req.body?.username === 'string' ? req.body.username.trim().slice(0, 24) : 'Player');
     const text = typeof req.body?.text === 'string' ? req.body.text.trim().slice(0, 220) : '';
     const kind = req.body?.kind === 'emote' || req.body?.kind === 'whisper' || req.body?.kind === 'sb'
       ? req.body.kind
@@ -770,6 +896,20 @@ async function startServer() {
     if (!text) {
       res.status(400).json({ error: 'Empty message' });
       return;
+    }
+    const userKey = username.toLowerCase();
+    if (store.bannedUsers?.[userKey]) {
+      res.status(403).json({ error: 'You are banned from Breaworlds 2.' });
+      return;
+    }
+    const mute = store.mutedUsers?.[userKey];
+    if (mute && mute.until > Date.now() && !STUDIO_GEM_BONUS_ACCOUNTS.has(userKey)) {
+      const minsLeft = Math.max(1, Math.ceil((mute.until - Date.now()) / 60000));
+      res.status(403).json({ error: `You are muted by ${mute.mutedBy} (${minsLeft}m left).` });
+      return;
+    }
+    if (mute && mute.until <= Date.now() && store.mutedUsers) {
+      delete store.mutedUsers[userKey];
     }
 
     const now = Date.now();
@@ -916,6 +1056,431 @@ async function startServer() {
     res.json({ ok: true, picked, droppedItems: existing.droppedItems });
   });
 
+  app.post('/api/mod/find', async (req, res) => {
+    const account = getAuthAccount(req);
+    if (!isModAccount(account) || !account) {
+      res.status(403).json({ error: 'Only Studio Mods (Mailbox / Bitdawn) can use /find.' });
+      return;
+    }
+    const itemId = typeof req.body?.itemId === 'string' ? req.body.itemId.trim().slice(0, 48) : '';
+    const rawCount = Number(req.body?.count);
+    const count = Number.isFinite(rawCount) ? Math.min(200, Math.max(1, Math.floor(rawCount))) : 1;
+    if (!itemId || itemId === 'fist' || itemId === 'wrench') {
+      res.status(400).json({ error: 'Invalid item id.' });
+      return;
+    }
+    account.profile.inventory[itemId] = (account.profile.inventory[itemId] || 0) + count;
+    await saveStore();
+    res.json({ ok: true, itemId, count, player: account.profile });
+  });
+
+  app.post('/api/mod/command', async (req, res) => {
+    const account = getAuthAccount(req);
+    if (!isModAccount(account) || !account) {
+      res.status(403).json({ error: 'Only Studio Mods (Mailbox / Bitdawn) can use mod commands.' });
+      return;
+    }
+    const command = typeof req.body?.command === 'string' ? req.body.command.toLowerCase() : '';
+    const targetRaw = typeof req.body?.target === 'string' ? req.body.target.trim().slice(0, 24) : '';
+    const worldRaw = typeof req.body?.worldName === 'string' ? req.body.worldName : 'START';
+    const worldClean = worldRaw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
+    const reason =
+      typeof req.body?.reason === 'string' && req.body.reason.trim()
+        ? req.body.reason.trim().slice(0, 120)
+        : 'Moderated by Studio Staff';
+    const minutesRaw = Number(req.body?.minutes);
+    const minutes = Number.isFinite(minutesRaw) ? Math.min(1440, Math.max(1, Math.floor(minutesRaw))) : 10;
+
+    if (!targetRaw) {
+      res.status(400).json({ error: 'Specify a target player name.' });
+      return;
+    }
+    const targetKey = targetRaw.toLowerCase();
+    if (STUDIO_GEM_BONUS_ACCOUNTS.has(targetKey)) {
+      res.status(400).json({ error: 'Cannot moderate another Studio Founder.' });
+      return;
+    }
+
+    const displayTarget = store.accounts[targetKey]?.username || targetRaw;
+    if (!store.bannedUsers) store.bannedUsers = {};
+    if (!store.mutedUsers) store.mutedUsers = {};
+
+    if (command === 'ban') {
+      store.bannedUsers[targetKey] = {
+        username: displayTarget,
+        reason,
+        bannedBy: account.username,
+        bannedAt: Date.now(),
+      };
+      for (const [tok, userKey] of Object.entries(store.sessions)) {
+        if (userKey === targetKey) delete store.sessions[tok];
+      }
+      for (const [wName, subs] of worldSubscribers.entries()) {
+        for (const sub of subs) {
+          if (sub.username.toLowerCase() === targetKey) {
+            try {
+              sub.res.write(
+                `event: force_kick\ndata: ${JSON.stringify({
+                  kind: 'ban',
+                  by: account.username,
+                  reason,
+                })}\n\n`,
+              );
+            } catch {
+              // ignore
+            }
+            subs.delete(sub);
+          }
+        }
+        const pMap = worldPlayers.get(wName);
+        if (pMap) {
+          let removed = false;
+          for (const [cid, lp] of pMap.entries()) {
+            if (lp.username.toLowerCase() === targetKey) {
+              pMap.delete(cid);
+              removed = true;
+            }
+          }
+          if (removed) {
+            broadcastWorldEvent(wName, 'players', { players: pruneAndGetPlayers(wName) });
+          }
+        }
+      }
+      await saveStore();
+      pushWorldChat(worldClean, {
+        id: `mod_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        sender: 'System',
+        text: `[MOD] ${account.username} banned ${displayTarget} (${reason}).`,
+        kind: 'system',
+        timestamp: Date.now(),
+      });
+      res.json({ ok: true, message: `Banned ${displayTarget}.` });
+      return;
+    }
+
+    if (command === 'unban') {
+      if (!store.bannedUsers[targetKey]) {
+        res.status(404).json({ error: `${displayTarget} is not banned.` });
+        return;
+      }
+      delete store.bannedUsers[targetKey];
+      await saveStore();
+      res.json({ ok: true, message: `Unbanned ${displayTarget}.` });
+      return;
+    }
+
+    if (command === 'mute') {
+      store.mutedUsers[targetKey] = {
+        username: displayTarget,
+        until: Date.now() + minutes * 60000,
+        mutedBy: account.username,
+      };
+      await saveStore();
+      pushWorldChat(worldClean, {
+        id: `mod_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        sender: 'System',
+        text: `[MOD] ${account.username} muted ${displayTarget} for ${minutes}m.`,
+        kind: 'system',
+        timestamp: Date.now(),
+      });
+      res.json({ ok: true, message: `Muted ${displayTarget} for ${minutes}m.` });
+      return;
+    }
+
+    if (command === 'unmute') {
+      delete store.mutedUsers[targetKey];
+      await saveStore();
+      res.json({ ok: true, message: `Unmuted ${displayTarget}.` });
+      return;
+    }
+
+    if (command === 'kill') {
+      let hitCount = 0;
+      for (const subs of worldSubscribers.values()) {
+        for (const sub of subs) {
+          if (sub.username.toLowerCase() === targetKey) {
+            hitCount++;
+            try {
+              sub.res.write(
+                `event: force_kill\ndata: ${JSON.stringify({
+                  by: account.username,
+                })}\n\n`,
+              );
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+      if (hitCount === 0) {
+        res.status(404).json({ error: `${displayTarget} is not online right now.` });
+        return;
+      }
+      pushWorldChat(worldClean, {
+        id: `mod_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        sender: 'System',
+        text: `[MOD] ${account.username} zapped ${displayTarget} back to the White Door!`,
+        kind: 'system',
+        timestamp: Date.now(),
+      });
+      res.json({ ok: true, message: `Zapped ${displayTarget}!` });
+      return;
+    }
+
+    res.status(400).json({ error: 'Unknown mod command.' });
+  });
+
+  app.post('/api/worlds/:name/kick', (req, res) => {
+    const raw = req.params.name || 'START';
+    const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
+    const authAcc = getAuthAccount(req);
+    const kicker =
+      authAcc?.username ||
+      (typeof req.body?.username === 'string' ? req.body.username.trim().slice(0, 24) : 'GuestBuilder');
+    const targetRaw = typeof req.body?.target === 'string' ? req.body.target.trim().slice(0, 24) : '';
+
+    if (!targetRaw) {
+      res.status(400).json({ error: 'Usage: /kick <username>' });
+      return;
+    }
+    const targetLower = targetRaw.toLowerCase();
+    if (targetLower === kicker.toLowerCase()) {
+      res.status(400).json({ error: 'You cannot kick yourself.' });
+      return;
+    }
+    if (STUDIO_GEM_BONUS_ACCOUNTS.has(targetLower)) {
+      res.status(403).json({ error: 'You cannot kick a Studio Founder.' });
+      return;
+    }
+    const w = store.worlds[clean];
+    if (w?.owner && w.owner.toLowerCase() === targetLower && !isModAccount(authAcc)) {
+      res.status(403).json({ error: 'You cannot kick the world owner out of their own world.' });
+      return;
+    }
+
+    const subs = worldSubscribers.get(clean);
+    let kickedName = targetRaw;
+    let found = false;
+    if (subs) {
+      for (const sub of subs) {
+        if (sub.username.toLowerCase() === targetLower) {
+          kickedName = sub.username;
+          found = true;
+          try {
+            sub.res.write(
+              `event: force_kick\ndata: ${JSON.stringify({
+                kind: 'kick',
+                by: kicker,
+                world: clean,
+              })}\n\n`,
+            );
+          } catch {
+            // ignore
+          }
+          subs.delete(sub);
+        }
+      }
+    }
+    const pMap = worldPlayers.get(clean);
+    if (pMap) {
+      for (const [cid, lp] of pMap.entries()) {
+        if (lp.username.toLowerCase() === targetLower) {
+          kickedName = lp.username;
+          found = true;
+          pMap.delete(cid);
+        }
+      }
+    }
+    if (!found) {
+      res.status(404).json({ error: `Player "${targetRaw}" is not in ${clean}.` });
+      return;
+    }
+
+    broadcastWorldEvent(clean, 'players', { players: pruneAndGetPlayers(clean) });
+    pushWorldChat(clean, {
+      id: `kick_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      sender: 'System',
+      text: `${kicker} kicked ${kickedName} out of ${clean}!`,
+      kind: 'system',
+      timestamp: Date.now(),
+    });
+    res.json({ ok: true, message: `Kicked ${kickedName} from ${clean}.` });
+  });
+
+  app.post('/api/worlds/:name/vending/configure', async (req, res) => {
+    const raw = req.params.name || 'START';
+    const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
+    const existing = store.worlds[clean];
+    if (!existing) {
+      res.status(404).json({ error: 'World not found' });
+      return;
+    }
+    const authAcc = getAuthAccount(req);
+    const username =
+      authAcc?.username ||
+      (typeof req.body?.username === 'string' ? req.body.username.trim().slice(0, 24) : 'Player');
+    const tx = Number(req.body?.tx);
+    const ty = Number(req.body?.ty);
+    if (!Number.isInteger(tx) || !Number.isInteger(ty) || tx < 0 || ty < 0 || tx >= WORLD_WIDTH || ty >= WORLD_HEIGHT) {
+      res.status(400).json({ error: 'Invalid vending coordinates' });
+      return;
+    }
+    const tileId = existing.tiles[ty * WORLD_WIDTH + tx];
+    if (tileId !== 'vending_machine' && tileId !== 'vending_lock') {
+      res.status(400).json({ error: 'No vending tile at this location.' });
+      return;
+    }
+    if (!existing.vendingMachines) existing.vendingMachines = {};
+    const key = `${tx},${ty}`;
+    const cur = existing.vendingMachines[key] || {
+      owner: existing.smallLocks.find((l) => l.x === tx && l.y === ty)?.owner || existing.owner || username,
+      itemId: null,
+      stock: 0,
+      priceGems: 10,
+    };
+    if (cur.owner !== username && !isModAccount(authAcc)) {
+      res.status(403).json({ error: `Only ${cur.owner} can configure this vending machine.` });
+      return;
+    }
+
+    const action = typeof req.body?.action === 'string' ? req.body.action : 'stock';
+    if (action === 'withdraw') {
+      if (!cur.itemId || cur.stock <= 0) {
+        res.status(400).json({ error: 'Nothing in stock to withdraw.' });
+        return;
+      }
+      const returnedItemId = cur.itemId;
+      const returnedCount = cur.stock;
+      cur.stock = 0;
+      cur.itemId = null;
+      if (authAcc) {
+        authAcc.profile.inventory[returnedItemId] =
+          (authAcc.profile.inventory[returnedItemId] || 0) + returnedCount;
+      }
+      existing.vendingMachines[key] = cur;
+      existing.updatedAt = new Date().toISOString();
+      await saveStore();
+      broadcastWorldEvent(clean, 'world_update', { world: existing });
+      res.json({
+        ok: true,
+        world: existing,
+        returnedItemId,
+        returnedCount,
+        player: authAcc?.profile,
+      });
+      return;
+    }
+
+    const itemId = typeof req.body?.itemId === 'string' ? req.body.itemId.trim().slice(0, 48) : cur.itemId;
+    const addStockRaw = Number(req.body?.addStock);
+    const addStock = Number.isFinite(addStockRaw) ? Math.max(0, Math.floor(addStockRaw)) : 0;
+    const priceRaw = Number(req.body?.priceGems);
+    const priceGems = Number.isFinite(priceRaw) ? Math.min(100000, Math.max(1, Math.floor(priceRaw))) : cur.priceGems || 10;
+
+    if (!itemId || itemId === 'fist' || itemId === 'wrench') {
+      res.status(400).json({ error: 'Select a valid item to sell.' });
+      return;
+    }
+    if (cur.itemId && cur.stock > 0 && cur.itemId !== itemId) {
+      res.status(400).json({ error: 'Withdraw current stock before switching to a different item.' });
+      return;
+    }
+    if (authAcc && addStock > 0) {
+      const owned = authAcc.profile.inventory[itemId] || 0;
+      if (owned < addStock) {
+        res.status(400).json({ error: 'You do not have enough of that item.' });
+        return;
+      }
+      authAcc.profile.inventory[itemId] = owned - addStock;
+    }
+
+    existing.vendingMachines[key] = {
+      owner: cur.owner,
+      itemId,
+      stock: (cur.itemId === itemId ? cur.stock : 0) + addStock,
+      priceGems,
+    };
+    existing.updatedAt = new Date().toISOString();
+    await saveStore();
+    broadcastWorldEvent(clean, 'world_update', { world: existing });
+    res.json({ ok: true, world: existing, player: authAcc?.profile });
+  });
+
+  app.post('/api/worlds/:name/vending/buy', async (req, res) => {
+    const raw = req.params.name || 'START';
+    const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
+    const existing = store.worlds[clean];
+    if (!existing) {
+      res.status(404).json({ error: 'World not found' });
+      return;
+    }
+    const authAcc = getAuthAccount(req);
+    const buyerName =
+      authAcc?.username ||
+      (typeof req.body?.username === 'string' ? req.body.username.trim().slice(0, 24) : 'GuestBuilder');
+    const tx = Number(req.body?.tx);
+    const ty = Number(req.body?.ty);
+    const qtyRaw = Number(req.body?.qty);
+    const qty = Number.isFinite(qtyRaw) ? Math.min(99, Math.max(1, Math.floor(qtyRaw))) : 1;
+    const key = `${tx},${ty}`;
+    const vend = existing.vendingMachines?.[key];
+
+    if (!vend || !vend.itemId || vend.stock < qty) {
+      res.status(400).json({ error: 'Not enough stock in this vending machine.' });
+      return;
+    }
+    const totalCost = vend.priceGems * qty;
+    if (authAcc) {
+      if (authAcc.profile.gems < totalCost) {
+        res.status(400).json({ error: `Need ${totalCost} Gems!` });
+        return;
+      }
+      authAcc.profile.gems -= totalCost;
+      authAcc.profile.inventory[vend.itemId] = (authAcc.profile.inventory[vend.itemId] || 0) + qty;
+    }
+
+    const sellerAcc = store.accounts[vend.owner.toLowerCase()];
+    if (sellerAcc && sellerAcc.username.toLowerCase() !== buyerName.toLowerCase()) {
+      sellerAcc.profile.gems += totalCost;
+    }
+
+    vend.stock -= qty;
+    existing.updatedAt = new Date().toISOString();
+    await saveStore();
+    broadcastWorldEvent(clean, 'world_update', { world: existing });
+    res.json({
+      ok: true,
+      world: existing,
+      itemId: vend.itemId,
+      qty,
+      totalCost,
+      player: authAcc?.profile,
+    });
+  });
+
+  app.post('/api/worlds/:name/sign', async (req, res) => {
+    const raw = req.params.name || 'START';
+    const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
+    const existing = store.worlds[clean];
+    if (!existing) {
+      res.status(404).json({ error: 'World not found' });
+      return;
+    }
+    const tx = Number(req.body?.tx);
+    const ty = Number(req.body?.ty);
+    const text = typeof req.body?.text === 'string' ? req.body.text.trim().slice(0, 120) : '';
+    if (!Number.isInteger(tx) || !Number.isInteger(ty) || existing.tiles[ty * WORLD_WIDTH + tx] !== 'sign_block') {
+      res.status(400).json({ error: 'No sign here' });
+      return;
+    }
+    if (!existing.signs) existing.signs = {};
+    existing.signs[`${tx},${ty}`] = text;
+    existing.updatedAt = new Date().toISOString();
+    await saveStore();
+    broadcastWorldEvent(clean, 'world_update', { world: existing });
+    res.json({ ok: true, world: existing });
+  });
+
   app.put('/api/worlds/:name', async (req, res) => {
     const raw = req.params.name || 'START';
     const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
@@ -923,8 +1488,39 @@ async function startServer() {
     const body = req.body;
     const senderClientId = typeof body?.clientId === 'string' ? body.clientId : undefined;
 
+    const authAcc = getAuthAccount(req);
+    const hasInvisibleOwner = Boolean(existing.invisibleLock || INVISIBLE_OWNED_WORLDS[clean]);
+    const canModifyInvisibleWorld =
+      !hasInvisibleOwner ||
+      (authAcc &&
+        (authAcc.username === existing.owner ||
+          isModAccount(authAcc) ||
+          (existing.worldAccess || []).includes(authAcc.username)));
+
+    if (!canModifyInvisibleWorld) {
+      res.status(403).json({ error: 'Protected by an Invisible Lock!' });
+      return;
+    }
+
     if (Array.isArray(body?.tiles) && body.tiles.length === WORLD_WIDTH * WORLD_HEIGHT) {
       existing.tiles = body.tiles;
+      if (existing.vendingMachines) {
+        for (const k of Object.keys(existing.vendingMachines)) {
+          const [kx, ky] = k.split(',').map(Number);
+          const tid = existing.tiles[ky * WORLD_WIDTH + kx];
+          if (tid !== 'vending_machine' && tid !== 'vending_lock') {
+            delete existing.vendingMachines[k];
+          }
+        }
+      }
+      if (existing.signs) {
+        for (const k of Object.keys(existing.signs)) {
+          const [kx, ky] = k.split(',').map(Number);
+          if (existing.tiles[ky * WORLD_WIDTH + kx] !== 'sign_block') {
+            delete existing.signs[k];
+          }
+        }
+      }
     }
     if (Array.isArray(body?.bgTiles) && body.bgTiles.length === WORLD_WIDTH * WORLD_HEIGHT) {
       existing.bgTiles = body.bgTiles;
@@ -932,11 +1528,21 @@ async function startServer() {
     if (Array.isArray(body?.trees)) {
       existing.trees = body.trees;
     }
-    if (body?.owner !== undefined) {
-      existing.owner = body.owner;
-    }
-    if (body?.worldLockPos !== undefined) {
-      existing.worldLockPos = body.worldLockPos;
+    if (hasInvisibleOwner) {
+      existing.owner = INVISIBLE_OWNED_WORLDS[clean] || existing.owner;
+      existing.invisibleLock = true;
+      existing.worldLockPos = null;
+      existing.worldLockId = null;
+    } else {
+      if (body?.owner !== undefined) {
+        existing.owner = body.owner;
+      }
+      if (body?.worldLockPos !== undefined) {
+        existing.worldLockPos = body.worldLockPos;
+      }
+      if (body?.worldLockId !== undefined) {
+        existing.worldLockId = body.worldLockId;
+      }
     }
     if (Array.isArray(body?.worldAccess)) {
       existing.worldAccess = body.worldAccess.filter((n: unknown) => typeof n === 'string').slice(0, 24);
@@ -959,6 +1565,79 @@ async function startServer() {
     res.json({ world: existing });
   });
 
+  const EXE_CACHE_PATH = path.join(DATA_DIR, 'Breaworlds 2.exe');
+  const LAUNCHER_SRC_PATH = path.join(__dirname, 'desktop', 'launcher-bun.ts');
+  let exeBuildPromise: Promise<string | null> | null = null;
+
+  const ensureWindowsExe = async (): Promise<string | null> => {
+    const rootExe = path.join(__dirname, 'Breaworlds 2.exe');
+    try {
+      const st = await fs.stat(rootExe);
+      if (st.size > 1024) return rootExe;
+    } catch {
+      // not prebuilt at root
+    }
+
+    let needRebuild = false;
+    try {
+      const [exeStat, srcStat] = await Promise.all([
+        fs.stat(EXE_CACHE_PATH),
+        fs.stat(LAUNCHER_SRC_PATH),
+      ]);
+      if (exeStat.size < 1024 || srcStat.mtimeMs > exeStat.mtimeMs) {
+        needRebuild = true;
+      } else {
+        return EXE_CACHE_PATH;
+      }
+    } catch {
+      needRebuild = true;
+    }
+
+    if (!needRebuild) return EXE_CACHE_PATH;
+    if (exeBuildPromise) return exeBuildPromise;
+
+    exeBuildPromise = (async () => {
+      try {
+        await fs.mkdir(DATA_DIR, { recursive: true });
+        await execFileAsync(
+          'bun',
+          [
+            'build',
+            LAUNCHER_SRC_PATH,
+            '--compile',
+            '--target=bun-windows-x64',
+            '--windows-hide-console',
+            '--outfile',
+            EXE_CACHE_PATH,
+          ],
+          { timeout: 45000 },
+        );
+        const st = await fs.stat(EXE_CACHE_PATH);
+        return st.size > 1024 ? EXE_CACHE_PATH : null;
+      } catch (err) {
+        console.error('Failed to compile Breaworlds 2.exe:', err);
+        return null;
+      } finally {
+        exeBuildPromise = null;
+      }
+    })();
+
+    return exeBuildPromise;
+  };
+
+  app.get(['/api/download/exe', '/download/breaworlds2.exe', '/Breaworlds%202.exe'], async (_req, res) => {
+    const exePath = await ensureWindowsExe();
+    if (!exePath) {
+      res.status(503).json({
+        error: 'Windows .exe builder is currently unavailable on this host. Use install-and-play.bat from the repo.',
+      });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/vnd.microsoft.portable-executable');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.download(exePath, 'Breaworlds 2.exe');
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -976,6 +1655,7 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Breaworlds 2 server listening on http://0.0.0.0:${PORT}`);
+    void ensureWindowsExe();
   });
 }
 

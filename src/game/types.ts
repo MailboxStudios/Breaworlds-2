@@ -18,6 +18,22 @@ export interface WorldDropItem {
   droppedAt: number;
 }
 
+export interface AreaLockEntry {
+  x: number;
+  y: number;
+  owner: string;
+  access?: string[];
+  lockId?: string;
+  radius?: number;
+}
+
+export interface VendingMachineData {
+  owner: string;
+  itemId: string | null;
+  stock: number;
+  priceGems: number;
+}
+
 export interface WorldData {
   name: string;
   width: number;
@@ -27,13 +43,23 @@ export interface WorldData {
   trees: PlantedTree[];
   owner: string | null;
   worldLockPos: { x: number; y: number } | null;
+  worldLockId?: string | null;
+  invisibleLock?: boolean;
   worldAccess?: string[];
-  smallLocks: Array<{ x: number; y: number; owner: string; access?: string[] }>;
+  smallLocks: AreaLockEntry[];
   droppedItems?: WorldDropItem[];
+  vendingMachines?: Record<string, VendingMachineData>;
+  signs?: Record<string, string>;
   spawnX: number;
   spawnY: number;
   theme: 'winter' | 'meadow' | 'cavern' | 'sky';
   updatedAt: string;
+}
+
+export function isCreatorMod(username?: string | null): boolean {
+  if (!username) return false;
+  const low = username.toLowerCase();
+  return low === 'mailbox' || low === 'bitdawn';
 }
 
 export interface WorldSummary {
@@ -102,6 +128,7 @@ export type WrenchTarget =
       kind: 'world_lock';
       tx: number;
       ty: number;
+      lockId: string;
       owner: string | null;
       access: string[];
     }
@@ -109,8 +136,23 @@ export type WrenchTarget =
       kind: 'small_lock';
       tx: number;
       ty: number;
+      lockId: string;
+      radius: number;
       owner: string;
       access: string[];
+    }
+  | {
+      kind: 'vending';
+      tx: number;
+      ty: number;
+      tileId: string;
+      owner: string;
+    }
+  | {
+      kind: 'sign';
+      tx: number;
+      ty: number;
+      text: string;
     }
   | {
       kind: 'tree';

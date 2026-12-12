@@ -64,6 +64,7 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
   // Authenticated state inside portal
   const [authPlayer, setAuthPlayer] = useState<PlayerProfile | null>(existingPlayer);
   const [authToken, setAuthToken] = useState<string | null>(existingToken);
+  const [generatedToken, setGeneratedToken] = useState<string | null>(null);
   const [backdropFailed, setBackdropFailed] = useState(false);
   const [retrying, setRetrying] = useState(false);
 
@@ -148,6 +149,7 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
     setActiveTab(tab);
     setBannerStatus(TAB_COPY[tab].status);
     setFeedback(null);
+    setGeneratedToken(null);
   };
 
   const handleToggleSound = async () => {
@@ -175,6 +177,7 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
       }
       setAuthPlayer(result.player);
       setAuthToken(result.accessToken);
+      setGeneratedToken(result.generatedPassword || null);
       setConnStatus('authenticated');
       setFeedback({
         message: result.message || 'Registration completed! Click Enter Breaworlds to play.',
@@ -220,6 +223,7 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
       }
       setAuthPlayer(result.player);
       setAuthToken(result.accessToken);
+      setGeneratedToken(null);
       setConnStatus('authenticated');
       setLoginPassword('');
       setFeedback({
@@ -533,6 +537,27 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
                   }`}
                 >
                   <div>{feedback.message}</div>
+                  {generatedToken && feedback.type === 'success' && (
+                    <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-black/35 border border-emerald-500/40 rounded-[3px]">
+                      <code className="font-mono text-xs text-amber-200 select-all">
+                        {generatedToken}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(generatedToken);
+                            setBannerStatus('Password token copied! Keep it safe to log in later.');
+                          } catch {
+                            setBannerStatus(`Password token: ${generatedToken}`);
+                          }
+                        }}
+                        className="game-btn px-2.5 py-1 rounded-[3px] text-xs font-bold cursor-pointer shrink-0"
+                      >
+                        Copy Token
+                      </button>
+                    </div>
+                  )}
                   {connStatus === 'offline' && (
                     <button
                       type="button"
@@ -610,9 +635,19 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
                 </div>
               )}
 
-              <p className="text-xs text-slate-300/90 font-sans">
-                WASD / Arrows Move · Space Jump · Click Break &amp; Build · 1-9 Hotbar · Esc Pause
-              </p>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                <p className="text-xs text-slate-300/90 font-sans">
+                  WASD / Arrows Move · Space Jump · Click Break &amp; Build · 1-9 Hotbar
+                </p>
+                <a
+                  href="/api/download/exe"
+                  download="Breaworlds 2.exe"
+                  onClick={() => setBannerStatus('Downloading Breaworlds 2.exe for Windows...')}
+                  className="game-btn px-3 py-1 rounded-[3px] text-xs font-bold whitespace-nowrap shrink-0 inline-flex items-center gap-1.5"
+                >
+                  <span>Download .exe (Win)</span>
+                </a>
+              </div>
             </div>
           </aside>
         </div>

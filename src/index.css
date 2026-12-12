@@ -133,8 +133,35 @@ body,
   margin-top: 2px;
 }
 
+.rainbow-name {
+  background: linear-gradient(
+    90deg,
+    #fb7185,
+    #fbbf24,
+    #4ade80,
+    #38bdf8,
+    #c084fc,
+    #fb7185
+  );
+  background-size: 200% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: rainbowShift 2.8s linear infinite;
+}
+
+@keyframes rainbowShift {
+  0% {
+    background-position: 0% center;
+  }
+  100% {
+    background-position: 200% center;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .tab-animate {
+  .tab-animate,
+  .rainbow-name {
     animation: none;
   }
 }

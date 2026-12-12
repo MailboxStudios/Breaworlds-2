@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { findSpliceRecipe, ITEMS } from '../game/items';
 import { gameAudio } from '../game/audio';
-import { OverheadBubble, PlayerProfile, RemotePlayerState, WorldData, WrenchTarget } from '../game/types';
+import { isCreatorMod, OverheadBubble, PlayerProfile, RemotePlayerState, WorldData, WrenchTarget } from '../game/types';
 
 interface GameCanvasProps {
   world: WorldData;
@@ -90,6 +90,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   const onPositionBroadcastRef = useRef(onPositionBroadcast);
   const onWrenchInspectRef = useRef(onWrenchInspect);
   const onPickupWorldDropRef = useRef(onPickupWorldDrop);
+  const onUpdateProfileRef = useRef(onUpdateProfile);
+  const onWorldMutatedRef = useRef(onWorldMutated);
+  const onToastRef = useRef(onToast);
+  const onHealthChangeRef = useRef(onHealthChange);
   const heldKeysRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
@@ -99,6 +103,22 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   useEffect(() => {
     playerRef.current = player;
   }, [player]);
+
+  useEffect(() => {
+    onUpdateProfileRef.current = onUpdateProfile;
+  }, [onUpdateProfile]);
+
+  useEffect(() => {
+    onWorldMutatedRef.current = onWorldMutated;
+  }, [onWorldMutated]);
+
+  useEffect(() => {
+    onToastRef.current = onToast;
+  }, [onToast]);
+
+  useEffect(() => {
+    onHealthChangeRef.current = onHealthChange;
+  }, [onHealthChange]);
 
   useEffect(() => {
     selectedItemRef.current = selectedItemId;
@@ -145,7 +165,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     onGround: false,
     coyoteTimer: 0,
     jumpBuffer: 0,
-    doubleJumpReady: true,
+    airJumpsLeft: 0,
     hp: 3,
     invulnTimer: 0,
     squashX: 1,
@@ -198,8 +218,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     s.invulnTimer = 0.6;
     s.drops = [];
     s.damageMap.clear();
-    onHealthChange(3);
-  }, [world.name, world.spawnX, world.spawnY, onRespawnTrigger, onHealthChange]);
+    onHealthChangeRef.current(3);
+  }, [world.name, world.spawnX, world.spawnY, onRespawnTrigger]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -363,11 +383,12 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         return false;
       }
       for (const lock of w.smallLocks) {
+        const radius = lock.radius ?? 4;
         if (
           lock.owner !== username &&
           !(lock.access || []).includes(username) &&
-          Math.abs(lock.x - tx) <= 4 &&
-          Math.abs(lock.y - ty) <= 4
+          Math.abs(lock.x - tx) <= radius &&
+          Math.abs(lock.y - ty) <= radius
         ) {
           return false;
         }
@@ -377,7 +398,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
     const persistWorldSoon = (w: WorldData) => {
       simRef.current.worldDirty = true;
-      onWorldMutated({ ...w });
+      onWorldMutatedRef.current({ ...w });
     };
 
     const handleTileAction = (tx: number, ty: number, forcePunch: boolean) => {
@@ -392,14 +413,18 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       const tileId = w.tiles[idx];
       const existingTreeIdx = w.trees.findIndex((t) => t.x === tx && t.y === ty);
       const existingTree = existingTreeIdx >= 0 ? w.trees[existingTreeIdx] : null;
+      const isAreaLockTile =
+        tileId === 'small_lock' ||
+        tileId === 'medium_lock' ||
+        tileId === 'huge_lock' ||
+        tileId === 'vending_lock';
 
-      // 0. WRENCH INSPECTION & LOCK SETTINGS (works on players, locks, trees, and blocks)
+      // 0. WRENCH INSPECTION & INTERACTIVE CONFIG
       if (activeId === 'wrench' && !forcePunch) {
         s.mouseDownLeft = false;
         const worldMouseX = s.mouseX + s.camX;
         const worldMouseY = s.mouseY + s.camY;
 
-        // Check remote players first
         for (const rp of remotePlayersRef.current) {
           if (Math.hypot(worldMouseX - (rp.x + s.w / 2), worldMouseY - (rp.y + s.h / 2)) <= 28) {
             onWrenchInspectRef.current?.({
@@ -411,7 +436,6 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             return;
           }
         }
-        // Check self
         if (Math.hypot(worldMouseX - (s.px + s.w / 2), worldMouseY - (s.py + s.h / 2)) <= 28) {
           onWrenchInspectRef.current?.({
             kind: 'player',
@@ -421,24 +445,47 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           });
           return;
         }
-        if (tileId === 'world_lock') {
+        if (tileId === 'world_lock' || tileId === 'titanium_lock') {
           onWrenchInspectRef.current?.({
             kind: 'world_lock',
             tx,
             ty,
+            lockId: tileId,
             owner: w.owner,
             access: w.worldAccess || [],
           });
           return;
         }
-        if (tileId === 'small_lock') {
+        if (isAreaLockTile) {
           const lock = w.smallLocks.find((l) => l.x === tx && l.y === ty);
           onWrenchInspectRef.current?.({
             kind: 'small_lock',
             tx,
             ty,
+            lockId: lock?.lockId || tileId,
+            radius: lock?.radius ?? ITEMS[tileId]?.lockRadius ?? 4,
             owner: lock?.owner || 'Unknown',
             access: lock?.access || [],
+          });
+          return;
+        }
+        if (tileId === 'vending_machine') {
+          const vend = w.vendingMachines?.[`${tx},${ty}`];
+          onWrenchInspectRef.current?.({
+            kind: 'vending',
+            tx,
+            ty,
+            tileId,
+            owner: vend?.owner || w.owner || p.username,
+          });
+          return;
+        }
+        if (tileId === 'sign_block') {
+          onWrenchInspectRef.current?.({
+            kind: 'sign',
+            tx,
+            ty,
+            text: w.signs?.[`${tx},${ty}`] || '',
           });
           return;
         }
@@ -450,6 +497,21 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             seedId: existingTree.seedId,
             plantedAt: existingTree.plantedAt,
             growDurationMs: existingTree.growDurationMs,
+          });
+          return;
+        }
+        if (
+          w.invisibleLock &&
+          (w.owner === p.username || (w.worldAccess || []).includes(p.username)) &&
+          (!tileId || tileId === 'air' || tileId === 'white_door')
+        ) {
+          onWrenchInspectRef.current?.({
+            kind: 'world_lock',
+            tx,
+            ty,
+            lockId: 'world_lock',
+            owner: w.owner,
+            access: w.worldAccess || [],
           });
           return;
         }
@@ -473,15 +535,42 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
       const activeItem = ITEMS[activeId] || ITEMS.fist;
 
-      // Check Lock protection
-      if (!canEditTile(w, tx, ty, p.username)) {
+      // Visitors can interact with Vending Machines, Vending Locks & Signs even in locked worlds!
+      const canEdit = canEditTile(w, tx, ty, p.username);
+      if (!canEdit && (tileId === 'vending_machine' || tileId === 'vending_lock')) {
+        s.mouseDownLeft = false;
+        const lockOwner = w.smallLocks.find((l) => l.x === tx && l.y === ty)?.owner;
+        const vendOwner = w.vendingMachines?.[`${tx},${ty}`]?.owner || lockOwner || w.owner || 'Shopkeeper';
+        onWrenchInspectRef.current?.({
+          kind: 'vending',
+          tx,
+          ty,
+          tileId,
+          owner: vendOwner,
+        });
+        return;
+      }
+      if (!canEdit && tileId === 'sign_block') {
+        s.mouseDownLeft = false;
+        onWrenchInspectRef.current?.({
+          kind: 'sign',
+          tx,
+          ty,
+          text: w.signs?.[`${tx},${ty}`] || '',
+        });
+        return;
+      }
+
+      if (!canEdit) {
         s.shakeTimer = 0.14;
         s.shakeIntensity = 3;
         gameAudio.playPunch();
-        onToast(
-          w.owner && w.owner !== p.username
-            ? `World locked by ${w.owner}. Visit WINTER, FARM, or your own world to build!`
-            : 'That area is protected by a Small Lock.',
+        onToastRef.current(
+          w.invisibleLock
+            ? "Protected by an Invisible Lock! Wait... this world IS locked!"
+            : w.owner && w.owner !== p.username
+            ? `World locked by ${w.owner}. Visit another open world to build!`
+            : 'That area is protected by a Lock.',
           'warn',
         );
         return;
@@ -492,7 +581,6 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
       // 1. PUNCH / HARVEST / BREAK
       if (activeItem.category === 'tool' || forcePunch) {
-        // Harvest tree if present
         if (existingTree) {
           const now = Date.now();
           const ready = now - existingTree.plantedAt >= existingTree.growDurationMs;
@@ -514,7 +602,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             }
             spawnParticles((tx + 0.5) * TILE_SIZE, (ty + 0.5) * TILE_SIZE, seedItem.accentColor, 16, 190);
             gameAudio.playBreak();
-            onToast(`Harvested ${seedItem.name} Tree!`, 'good');
+            onToastRef.current(`Harvested ${seedItem.name} Tree!`, 'good');
           } else {
             spawnDrop('item', (tx + 0.5) * TILE_SIZE, (ty + 0.5) * TILE_SIZE, 0, existingTree.seedId);
             spawnParticles((tx + 0.5) * TILE_SIZE, (ty + 0.5) * TILE_SIZE, '#4ade80', 8, 120);
@@ -535,9 +623,16 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         const blockItem = ITEMS[tileId];
         if (!blockItem) return;
 
+        // Prevent breaking Vending Machine / Vending Lock while it still holds items!
+        if ((tileId === 'vending_machine' || tileId === 'vending_lock') && (w.vendingMachines?.[`${tx},${ty}`]?.stock || 0) > 0) {
+          onToastRef.current('Withdraw items from the Vending Machine with your Wrench before breaking it!', 'warn');
+          return;
+        }
+
         const key = `${tx},${ty}`;
         const prev = s.damageMap.get(key) || { hits: 0, flashUntil: 0 };
-        const power = p.wearables.tool === 'golden_pickaxe' ? 2 : 1;
+        const toolItem = p.wearables.tool ? ITEMS[p.wearables.tool] : null;
+        const power = toolItem?.breakPower || 1;
         const nextHits = prev.hits + power;
         const now = performance.now();
 
@@ -545,23 +640,29 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           s.damageMap.delete(key);
           w.tiles[idx] = 'air';
 
-          // Handle lock removal
-          if (tileId === 'world_lock') {
+          if (tileId === 'world_lock' || tileId === 'titanium_lock') {
             w.owner = null;
             w.worldLockPos = null;
-          } else if (tileId === 'small_lock') {
+            w.worldLockId = null;
+          } else if (isAreaLockTile) {
             w.smallLocks = w.smallLocks.filter((l) => !(l.x === tx && l.y === ty));
           }
 
-          // Drops: block + chance of seed + chance of gems
           spawnDrop('item', (tx + 0.5) * TILE_SIZE, (ty + 0.5) * TILE_SIZE, 0, tileId);
           if (blockItem.seedId && Math.random() < 0.48) {
             spawnDrop('item', (tx + 0.5) * TILE_SIZE, (ty + 0.5) * TILE_SIZE, 0, blockItem.seedId);
           }
-          const gemChance = tileId === 'gold_block' ? 1 : tileId === 'rock_block' ? 0.55 : 0.34;
+          const gemChance =
+            tileId === 'diamond_block' || tileId === 'gold_block' || tileId === 'emerald_block'
+              ? 1
+              : tileId === 'rock_block' || tileId === 'obsidian_block'
+              ? 0.55
+              : 0.34;
           if (Math.random() < gemChance) {
             const gemAmt =
-              tileId === 'gold_block'
+              tileId === 'diamond_block'
+                ? 14
+                : tileId === 'gold_block' || tileId === 'emerald_block'
                 ? 8
                 : tileId === 'ice_block'
                 ? 3
@@ -571,7 +672,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             spawnDrop('gem', (tx + 0.5) * TILE_SIZE, (ty + 0.5) * TILE_SIZE, gemAmt);
           }
 
-          if (tileId === 'gold_block' || tileId === 'world_lock') {
+          if (tileId === 'gold_block' || tileId === 'diamond_block' || tileId === 'world_lock' || tileId === 'titanium_lock') {
             s.hitstopTimer = 0.04;
             s.shakeTimer = 0.16;
             s.shakeIntensity = 4;
@@ -592,15 +693,14 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         const count = p.inventory[activeItem.id] || 0;
         if (count <= 0) return;
 
-        // Splicing if there is already a young tree/seed here!
         if (existingTree) {
           if (existingTree.seedId === activeItem.id) {
-            onToast('Plant a different seed to splice!', 'info');
+            onToastRef.current('Plant a different seed to splice!', 'info');
             return;
           }
           const recipe = findSpliceRecipe(existingTree.seedId, activeItem.id);
           if (!recipe) {
-            onToast(
+            onToastRef.current(
               `${ITEMS[existingTree.seedId]?.name || 'Seed'} + ${activeItem.name} cannot splice. Check Recipes!`,
               'warn',
             );
@@ -611,7 +711,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           existingTree.plantedAt = Date.now();
           existingTree.growDurationMs = resultSeed?.growDurationMs || 9000;
 
-          onUpdateProfile((prev) => {
+          onUpdateProfileRef.current((prev) => {
             const nextInv = { ...prev.inventory };
             nextInv[activeItem.id] = Math.max(0, (nextInv[activeItem.id] || 0) - 1);
             const nextDiscovered = prev.discoveredSplices.includes(recipe.id)
@@ -630,15 +730,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           s.shakeTimer = 0.16;
           s.shakeIntensity = 3.5;
           gameAudio.playSplice();
-          onToast(
-            `Spliced ${resultSeed?.name}! +${recipe.bonusGems} Gems`,
-            'good',
-          );
+          onToastRef.current(`Spliced ${resultSeed?.name}! +${recipe.bonusGems} Gems`, 'good');
           persistWorldSoon(w);
           return;
         }
 
-        // Plant new seed if tile is air and tile below is solid
         if (tileId === 'air' && ty + 1 < w.height && isSolidAt(w, tx, ty + 1)) {
           w.trees.push({
             x: tx,
@@ -647,7 +743,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             plantedAt: Date.now(),
             growDurationMs: activeItem.growDurationMs || 6000,
           });
-          onUpdateProfile((prev) => ({
+          onUpdateProfileRef.current((prev) => ({
             ...prev,
             inventory: {
               ...prev.inventory,
@@ -658,17 +754,16 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           gameAudio.playPlant();
           persistWorldSoon(w);
         } else {
-          onToast('Plant seeds on open air above a solid block.', 'info');
+          onToastRef.current('Plant seeds on open air above a solid block.', 'info');
         }
         return;
       }
 
-      // 3. PLACE BLOCKS OR LOCKS
-      if (activeItem.category === 'block' || activeItem.category === 'lock') {
+      // 3. PLACE BLOCKS, LOCKS, OR VENDING MACHINES
+      if (activeItem.category === 'block' || activeItem.category === 'lock' || activeItem.category === 'vending') {
         const count = p.inventory[activeItem.id] || 0;
         if (count <= 0 || tileId !== 'air' || existingTree) return;
 
-        // Prevent placing a solid block directly inside the player's body
         const tileRect = {
           x: tx * TILE_SIZE,
           y: ty * TILE_SIZE,
@@ -682,25 +777,46 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           s.py + s.h > tileRect.y;
         if (activeItem.solid && overlapsPlayer) return;
 
-        if (activeItem.id === 'world_lock') {
-          if (w.worldLockPos) {
-            onToast('This world already has a World Lock!', 'warn');
+        if (activeItem.id === 'world_lock' || activeItem.id === 'titanium_lock') {
+          if (w.worldLockPos || w.invisibleLock) {
+            onToastRef.current('This world already has a World Lock!', 'warn');
             return;
           }
           w.owner = p.username;
           w.worldLockPos = { x: tx, y: ty };
+          w.worldLockId = activeItem.id;
           gameAudio.playLock();
-          onToast(`World "${w.name}" claimed by ${p.username}!`, 'good');
-        } else if (activeItem.id === 'small_lock') {
-          w.smallLocks.push({ x: tx, y: ty, owner: p.username });
+          onToastRef.current(`World "${w.name}" claimed with ${activeItem.name}!`, 'good');
+        } else if (activeItem.category === 'lock') {
+          const newRadius = activeItem.lockRadius ?? 4;
+          const overlapsOtherLock = w.smallLocks.some((l) => {
+            if (l.owner === p.username || (l.access || []).includes(p.username)) return false;
+            const otherR = l.radius ?? 4;
+            return Math.abs(l.x - tx) <= newRadius + otherR && Math.abs(l.y - ty) <= newRadius + otherR;
+          });
+          if (overlapsOtherLock) {
+            onToastRef.current('Too close to another builder’s Lock!', 'warn');
+            return;
+          }
+          w.smallLocks.push({
+            x: tx,
+            y: ty,
+            owner: p.username,
+            lockId: activeItem.id,
+            radius: newRadius,
+          });
           gameAudio.playLock();
-          onToast('Small Lock placed! 9x9 area protected.', 'good');
+          const span = newRadius * 2 + 1;
+          onToastRef.current(`${activeItem.name} placed! ${span}x${span} area protected.`, 'good');
+        } else if (activeItem.id === 'vending_machine') {
+          gameAudio.playLock();
+          onToastRef.current('Vending Machine placed! Use Wrench to stock items & set price.', 'good');
         } else {
           gameAudio.playPlace();
         }
 
         w.tiles[idx] = activeItem.id;
-        onUpdateProfile((prev) => ({
+        onUpdateProfileRef.current((prev) => ({
           ...prev,
           inventory: {
             ...prev.inventory,
@@ -749,10 +865,17 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             if (Math.abs(s.vx) < 8) s.vx = 0;
           }
 
+          const wingItem = p.wearables.wings ? ITEMS[p.wearables.wings] : null;
+          const maxAirJumps = wingItem?.extraJumps || 0;
+          const isJetpack = wingItem?.wingStyle === 'jetpack';
+          const cxMid = Math.floor((s.px + s.w / 2) / TILE_SIZE);
+          const cyMid = Math.floor((s.py + s.h * 0.55) / TILE_SIZE);
+          const inWater = w.tiles[cyMid * w.width + cxMid] === 'water_block';
+
           // Coyote time & jump buffer
-          if (s.onGround) {
+          if (s.onGround || inWater) {
             s.coyoteTimer = 0.11;
-            s.doubleJumpReady = true;
+            s.airJumpsLeft = maxAirJumps;
           } else {
             s.coyoteTimer = Math.max(0, s.coyoteTimer - dt);
           }
@@ -766,32 +889,56 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
           if (s.jumpBuffer > 0) {
             if (s.coyoteTimer > 0) {
-              s.vy = JUMP_VELOCITY;
+              s.vy = inWater ? JUMP_VELOCITY * 0.65 : JUMP_VELOCITY;
               s.onGround = false;
               s.coyoteTimer = 0;
               s.jumpBuffer = 0;
               s.squashX = 0.8;
               s.squashY = 1.24;
               gameAudio.playJump(false);
-              spawnParticles(s.px + s.w / 2, s.py + s.h, '#e2eef8', 5, 70);
-            } else if (p.wearables.wings === 'frost_wings' && s.doubleJumpReady) {
+              spawnParticles(s.px + s.w / 2, s.py + s.h, inWater ? '#7dd3fc' : '#e2eef8', 5, 70);
+            } else if (s.airJumpsLeft > 0) {
               s.vy = JUMP_VELOCITY * 0.9;
-              s.doubleJumpReady = false;
+              s.airJumpsLeft -= 1;
               s.jumpBuffer = 0;
               s.squashX = 0.82;
               s.squashY = 1.2;
               gameAudio.playJump(true);
-              spawnParticles(s.px + s.w / 2, s.py + s.h * 0.6, '#bae6fd', 9, 110);
+              spawnParticles(
+                s.px + s.w / 2,
+                s.py + s.h * 0.6,
+                wingItem?.accentColor || '#bae6fd',
+                9,
+                110,
+              );
             }
           }
 
-          // Frost Wings gentle glide if holding Space/W while falling
           const holdingJump =
             heldKeys.has('Space') || heldKeys.has('KeyW') || heldKeys.has('ArrowUp');
-          const gravityScale =
-            p.wearables.wings === 'frost_wings' && holdingJump && s.vy > 0 ? 0.35 : 1;
+          const holdingDown = heldKeys.has('KeyS') || heldKeys.has('ArrowDown');
 
-          s.vy = Math.min(MAX_FALL_SPEED, s.vy + GRAVITY * gravityScale * dt);
+          if (isJetpack && holdingJump && !s.onGround && wingItem?.jetpackPower) {
+            const thrust = wingItem.jetpackPower;
+            s.vy = Math.max(-thrust, s.vy - thrust * 3.1 * dt);
+            if (Math.random() < 0.7) {
+              spawnParticles(
+                s.px + s.w / 2 - s.facing * 5,
+                s.py + s.h * 0.75,
+                wingItem.accentColor || '#fb923c',
+                2,
+                110,
+              );
+            }
+          }
+
+          const gravityScale = inWater
+            ? 0.34
+            : wingItem?.wingStyle === 'wings' && holdingJump && s.vy > 0
+            ? 0.3
+            : 1;
+
+          s.vy = Math.min(inWater ? 260 : MAX_FALL_SPEED, s.vy + GRAVITY * gravityScale * dt);
 
           // Horizontal move + tile collision
           s.px += s.vx * dt;
@@ -826,8 +973,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             }
           }
 
-          // Vertical move + tile collision
+          // Vertical move + tile collision (with one-way wood_platform & bounce pad)
           const prevGround = s.onGround;
+          const prevBottom = s.py + s.h;
           s.onGround = false;
           s.py += s.vy * dt;
           const leftCol = Math.floor((s.px + 2) / TILE_SIZE);
@@ -835,8 +983,27 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           if (s.vy >= 0) {
             const footTile = Math.floor((s.py + s.h) / TILE_SIZE);
             for (let tx = leftCol; tx <= rightCol; tx++) {
-              if (isSolidAt(w, tx, footTile)) {
+              const landTileId =
+                tx >= 0 && footTile >= 0 && tx < w.width && footTile < w.height
+                  ? w.tiles[footTile * w.width + tx]
+                  : 'bedrock';
+              const isOneWayLand =
+                landTileId === 'wood_platform' &&
+                !holdingDown &&
+                prevBottom <= footTile * TILE_SIZE + 8;
+
+              if (isSolidAt(w, tx, footTile) || isOneWayLand) {
                 s.py = footTile * TILE_SIZE - s.h - 0.01;
+                if (landTileId === 'bouncy_shroom') {
+                  s.vy = -820;
+                  s.onGround = false;
+                  s.airJumpsLeft = maxAirJumps;
+                  s.squashX = 0.72;
+                  s.squashY = 1.32;
+                  gameAudio.playJump(true);
+                  spawnParticles(s.px + s.w / 2, s.py + s.h, '#f0abfc', 12, 160);
+                  break;
+                }
                 if (!prevGround && s.vy > 260) {
                   s.squashX = 1.24;
                   s.squashY = 0.78;
@@ -857,13 +1024,16 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             }
           }
 
-          // Hazard (Lava) collision check
+          // Hazard (Lava / Spikes) collision check
           s.invulnTimer = Math.max(0, s.invulnTimer - dt);
           if (s.invulnTimer <= 0) {
             const cxTile = Math.floor((s.px + s.w / 2) / TILE_SIZE);
             const cyTile = Math.floor((s.py + s.h * 0.7) / TILE_SIZE);
-            const overlapTile = w.tiles[cyTile * w.width + cxTile];
-            if (overlapTile === 'lava_block') {
+            const overlapTile =
+              cxTile >= 0 && cyTile >= 0 && cxTile < w.width && cyTile < w.height
+                ? w.tiles[cyTile * w.width + cxTile]
+                : 'air';
+            if (ITEMS[overlapTile]?.hazard) {
               s.hp = Math.max(0, s.hp - 1);
               s.invulnTimer = 1.1;
               s.vy = -420;
@@ -872,9 +1042,12 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               s.shakeIntensity = 7;
               spawnParticles(s.px + s.w / 2, s.py + s.h / 2, '#fb923c', 18, 220);
               gameAudio.playHurt();
-              onHealthChange(s.hp);
+              onHealthChangeRef.current(s.hp);
               if (s.hp <= 0) {
-                onToast('Ouch! You fell in lava and respawned at the White Door.', 'warn');
+                onToastRef.current(
+                  `Ouch! You hit ${ITEMS[overlapTile]?.name || 'a hazard'} and were knocked out.`,
+                  'warn',
+                );
               }
             }
           }
@@ -932,11 +1105,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               if (d.kind === 'gem') {
                 gameAudio.playGem();
                 spawnParticles(d.x, d.y, '#34d399', 8, 110);
-                onUpdateProfile((prev) => ({ ...prev, gems: prev.gems + d.gemValue }));
+                onUpdateProfileRef.current((prev) => ({ ...prev, gems: prev.gems + d.gemValue }));
               } else if (d.itemId) {
                 const pickedId = d.itemId;
                 gameAudio.playPlace();
-                onUpdateProfile((prev) => ({
+                onUpdateProfileRef.current((prev) => ({
                   ...prev,
                   inventory: {
                     ...prev.inventory,
@@ -1144,20 +1317,128 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             continue;
           }
 
-          if (tileId === 'world_lock' || tileId === 'small_lock') {
-            // Subtle protection grid around Small Lock
-            if (tileId === 'small_lock') {
-              ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
-              ctx.lineWidth = 1.5;
-              ctx.strokeRect(
-                (tx - 4) * TILE_SIZE,
-                (ty - 4) * TILE_SIZE,
-                9 * TILE_SIZE,
-                9 * TILE_SIZE,
-              );
+          if (tileId === 'water_block') {
+            const wave = Math.sin(nowPerf * 0.004 + tx) * 2;
+            ctx.fillStyle = 'rgba(14, 165, 233, 0.58)';
+            ctx.fillRect(x, y + 2, TILE_SIZE, TILE_SIZE - 2);
+            ctx.fillStyle = 'rgba(186, 230, 253, 0.55)';
+            ctx.fillRect(x, y + 2 + wave * 0.5, TILE_SIZE, 4);
+            continue;
+          }
+
+          if (tileId === 'spikes_block') {
+            ctx.fillStyle = '#94a3b8';
+            ctx.strokeStyle = '#0f172a';
+            ctx.lineWidth = 1.5;
+            for (let sp = 0; sp < 3; sp++) {
+              const sx = x + sp * 12;
+              ctx.beginPath();
+              ctx.moveTo(sx + 1, y + TILE_SIZE);
+              ctx.lineTo(sx + 6, y + 12);
+              ctx.lineTo(sx + 11, y + TILE_SIZE);
+              ctx.closePath();
+              ctx.fill();
+              ctx.stroke();
             }
-            // Lock body
-            ctx.fillStyle = tileId === 'world_lock' ? '#f59e0b' : '#cbd5e1';
+            continue;
+          }
+
+          if (tileId === 'wood_platform') {
+            ctx.fillStyle = item.color;
+            ctx.fillRect(x, y, TILE_SIZE, 10);
+            ctx.fillStyle = item.accentColor;
+            ctx.fillRect(x, y + 8, TILE_SIZE, 3);
+            ctx.strokeStyle = '#0f172a';
+            ctx.lineWidth = 1;
+            ctx.strokeRect(x + 0.5, y + 0.5, TILE_SIZE - 1, 10);
+            continue;
+          }
+
+          if (tileId === 'bouncy_shroom') {
+            ctx.fillStyle = '#e2e8f0';
+            ctx.fillRect(x + 12, y + 18, 12, 18);
+            ctx.fillStyle = item.color;
+            ctx.fillRect(x + 2, y + 8, TILE_SIZE - 4, 13);
+            ctx.fillStyle = item.accentColor;
+            ctx.fillRect(x + 6, y + 10, 6, 4);
+            ctx.fillRect(x + 20, y + 11, 5, 4);
+            ctx.strokeStyle = '#0f172a';
+            ctx.strokeRect(x + 2, y + 8, TILE_SIZE - 4, 13);
+            continue;
+          }
+
+          if (tileId === 'torch_block') {
+            const flicker = Math.sin(nowPerf * 0.015 + tx) * 2;
+            ctx.fillStyle = '#78350f';
+            ctx.fillRect(x + 15, y + 14, 6, 20);
+            ctx.fillStyle = '#f97316';
+            ctx.beginPath();
+            ctx.arc(x + 18, y + 11 + flicker * 0.3, 6, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillStyle = '#fef08a';
+            ctx.beginPath();
+            ctx.arc(x + 18, y + 11 + flicker * 0.3, 3, 0, Math.PI * 2);
+            ctx.fill();
+            continue;
+          }
+
+          if (tileId === 'sign_block') {
+            ctx.fillStyle = '#78350f';
+            ctx.fillRect(x + 16, y + 20, 4, 16);
+            ctx.fillStyle = item.color;
+            ctx.fillRect(x + 4, y + 6, TILE_SIZE - 8, 16);
+            ctx.strokeStyle = '#0f172a';
+            ctx.strokeRect(x + 4, y + 6, TILE_SIZE - 8, 16);
+            ctx.fillStyle = item.accentColor;
+            ctx.fillRect(x + 8, y + 10, TILE_SIZE - 16, 2);
+            ctx.fillRect(x + 8, y + 15, TILE_SIZE - 18, 2);
+            continue;
+          }
+
+          if (tileId === 'vending_machine') {
+            const vend = w.vendingMachines?.[`${tx},${ty}`];
+            ctx.fillStyle = '#1e3a8a';
+            ctx.fillRect(x + 3, y + 2, TILE_SIZE - 6, TILE_SIZE - 2);
+            ctx.strokeStyle = '#0f172a';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(x + 3, y + 2, TILE_SIZE - 6, TILE_SIZE - 2);
+            ctx.fillStyle = '#38bdf8';
+            ctx.fillRect(x + 7, y + 6, TILE_SIZE - 14, 14);
+            if (vend?.itemId && ITEMS[vend.itemId] && vend.stock > 0) {
+              ctx.fillStyle = ITEMS[vend.itemId].color;
+              ctx.fillRect(x + 13, y + 8, 10, 10);
+            }
+            ctx.fillStyle = '#facc15';
+            ctx.fillRect(x + 8, y + 24, 10, 4);
+            ctx.fillStyle = '#0f172a';
+            ctx.fillRect(x + 21, y + 23, 6, 7);
+            continue;
+          }
+
+          if (
+            tileId === 'world_lock' ||
+            tileId === 'titanium_lock' ||
+            tileId === 'small_lock' ||
+            tileId === 'medium_lock' ||
+            tileId === 'huge_lock' ||
+            tileId === 'vending_lock'
+          ) {
+            if (tileId !== 'world_lock' && tileId !== 'titanium_lock') {
+              const lockEntry = w.smallLocks.find((l) => l.x === tx && l.y === ty);
+              const r = lockEntry?.radius ?? item.lockRadius ?? 4;
+              const span = r * 2 + 1;
+              ctx.strokeStyle =
+                tileId === 'huge_lock'
+                  ? 'rgba(168, 85, 247, 0.35)'
+                  : tileId === 'medium_lock'
+                  ? 'rgba(52, 211, 153, 0.35)'
+                  : tileId === 'vending_lock'
+                  ? 'rgba(251, 191, 36, 0.45)'
+                  : 'rgba(148, 163, 184, 0.35)';
+              ctx.lineWidth = 1.5;
+              ctx.strokeRect((tx - r) * TILE_SIZE, (ty - r) * TILE_SIZE, span * TILE_SIZE, span * TILE_SIZE);
+            }
+            ctx.fillStyle = item.color;
             ctx.strokeStyle = '#111827';
             ctx.lineWidth = 2;
             ctx.beginPath();
@@ -1165,13 +1446,18 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             ctx.stroke();
             ctx.fillRect(x + 7, y + 13, TILE_SIZE - 14, TILE_SIZE - 16);
             ctx.strokeRect(x + 7, y + 13, TILE_SIZE - 14, TILE_SIZE - 16);
-            ctx.fillStyle = tileId === 'world_lock' ? '#38bdf8' : '#1e293b';
+            ctx.fillStyle = item.accentColor;
             ctx.fillRect(x + 15, y + 18, 6, 8);
             continue;
           }
 
-          // Standard blocks
-          ctx.fillStyle = item.color;
+          // Standard blocks & Rainbow animation
+          if (tileId === 'rainbow_block') {
+            const hue = Math.floor((nowPerf * 0.08 + tx * 18 + ty * 12) % 360);
+            ctx.fillStyle = `hsl(${hue}, 82%, 58%)`;
+          } else {
+            ctx.fillStyle = item.color;
+          }
           ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
 
           // Top cap / pattern
@@ -1194,10 +1480,24 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             ctx.fillStyle = 'rgba(255,255,255,0.45)';
             ctx.fillRect(x + 4, y + 4, 8, 2);
             ctx.fillRect(x + 4, y + 6, 2, 8);
-          } else if (tileId === 'gold_block' || tileId === 'ice_block') {
+          } else if (
+            tileId === 'gold_block' ||
+            tileId === 'ice_block' ||
+            tileId === 'emerald_block' ||
+            tileId === 'diamond_block' ||
+            tileId === 'neon_block'
+          ) {
             ctx.fillStyle = item.accentColor;
             ctx.fillRect(x + 5, y + 5, 10, 5);
-          } else if (tileId === 'rock_block') {
+            if (tileId === 'neon_block') {
+              ctx.strokeStyle = item.accentColor;
+              ctx.strokeRect(x + 3, y + 3, TILE_SIZE - 6, TILE_SIZE - 6);
+            }
+          } else if (tileId === 'chest_block') {
+            ctx.fillStyle = item.accentColor;
+            ctx.fillRect(x, y + 14, TILE_SIZE, 4);
+            ctx.fillRect(x + 15, y + 12, 6, 8);
+          } else if (tileId === 'rock_block' || tileId === 'obsidian_block' || tileId === 'marble_block') {
             ctx.fillStyle = item.accentColor;
             ctx.fillRect(x + 6, y + 8, 7, 5);
             ctx.fillRect(x + 20, y + 20, 8, 6);
@@ -1401,6 +1701,140 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         ctx.strokeRect(hoverTx * TILE_SIZE + 1, hoverTy * TILE_SIZE + 1, TILE_SIZE - 2, TILE_SIZE - 2);
       }
 
+      // Helper for rendering all Wings, Jetpacks, Hats, and Tools cleanly on any character
+      const drawBackGear = (
+        wearables: { hat: string | null; wings: string | null; tool: string | null },
+        facing: 1 | -1,
+      ) => {
+        if (!wearables.wings) return;
+        const wItem = ITEMS[wearables.wings];
+        if (!wItem) return;
+        ctx.strokeStyle = '#0f172a';
+        ctx.lineWidth = 1.5;
+
+        if (wItem.wingStyle === 'jetpack') {
+          ctx.fillStyle = wItem.color;
+          ctx.fillRect(-facing * 12 - 4, -24, 9, 15);
+          ctx.strokeRect(-facing * 12 - 4, -24, 9, 15);
+          ctx.fillStyle = wItem.accentColor;
+          ctx.fillRect(-facing * 12 - 3, -21, 7, 4);
+          const flame = 4 + Math.sin(nowPerf * 0.03) * 2.5;
+          ctx.fillStyle = wItem.id === 'neon_jetpack' ? '#22d3ee' : '#fb923c';
+          ctx.fillRect(-facing * 12 - 2, -9, 5, flame);
+        } else {
+          const flap = Math.sin(nowPerf * 0.012) * 4.5;
+          ctx.fillStyle = wItem.color;
+          ctx.beginPath();
+          ctx.moveTo(-facing * 4, -22);
+          ctx.lineTo(-facing * 22, -33 + flap);
+          ctx.lineTo(-facing * 18, -13 + flap * 0.5);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = wItem.accentColor;
+          ctx.beginPath();
+          ctx.moveTo(-facing * 5, -21);
+          ctx.lineTo(-facing * 16, -27 + flap * 0.8);
+          ctx.lineTo(-facing * 14, -17 + flap * 0.4);
+          ctx.closePath();
+          ctx.fill();
+        }
+      };
+
+      const drawHeadAndTool = (
+        wearables: { hat: string | null; wings: string | null; tool: string | null },
+        facing: 1 | -1,
+        punchExtend: number,
+      ) => {
+        if (wearables.hat && ITEMS[wearables.hat]) {
+          const hItem = ITEMS[wearables.hat];
+          ctx.strokeStyle = '#0f172a';
+          ctx.lineWidth = 1.5;
+          if (hItem.id === 'winter_crown' || hItem.id === 'crown_gold') {
+            ctx.fillStyle = hItem.color;
+            ctx.beginPath();
+            ctx.moveTo(-9, -34);
+            ctx.lineTo(-9, -42);
+            ctx.lineTo(-3, -37);
+            ctx.lineTo(0, -44);
+            ctx.lineTo(3, -37);
+            ctx.lineTo(9, -42);
+            ctx.lineTo(9, -34);
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+          } else if (hItem.id === 'top_hat') {
+            ctx.fillStyle = hItem.color;
+            ctx.fillRect(-11, -37, 22, 3);
+            ctx.fillRect(-7, -47, 14, 10);
+            ctx.strokeRect(-7, -47, 14, 10);
+            ctx.fillStyle = hItem.accentColor;
+            ctx.fillRect(-7, -39, 14, 2);
+          } else if (hItem.id === 'wizard_hat') {
+            ctx.fillStyle = hItem.color;
+            ctx.fillRect(-12, -36, 24, 3);
+            ctx.beginPath();
+            ctx.moveTo(-8, -36);
+            ctx.lineTo(0, -50);
+            ctx.lineTo(8, -36);
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+          } else if (hItem.id === 'santa_hat') {
+            ctx.fillStyle = hItem.color;
+            ctx.fillRect(-9, -41, 18, 7);
+            ctx.strokeRect(-9, -41, 18, 7);
+            ctx.fillStyle = hItem.accentColor;
+            ctx.fillRect(-10, -36, 20, 3);
+          } else if (hItem.id === 'ninja_hood') {
+            ctx.fillStyle = hItem.color;
+            ctx.fillRect(-9, -35, 18, 4);
+            ctx.fillStyle = hItem.accentColor;
+            ctx.fillRect(-9, -33, 18, 2);
+          } else if (hItem.id === 'cyber_visor') {
+            ctx.fillStyle = hItem.color;
+            ctx.fillRect(-8 + facing * 2, -31, 16, 5);
+            ctx.strokeRect(-8 + facing * 2, -31, 16, 5);
+          }
+        }
+
+        if (wearables.tool && ITEMS[wearables.tool]) {
+          const tItem = ITEMS[wearables.tool];
+          ctx.fillStyle = tItem.accentColor;
+          ctx.fillRect(facing * 10 + punchExtend, -27, 3, 14);
+          ctx.fillStyle = tItem.color;
+          ctx.fillRect(facing * 7 + punchExtend, -29, 10, 4);
+        }
+      };
+
+      const drawPlayerTag = (
+        cx: number,
+        topY: number,
+        username: string,
+        fallbackColor: string,
+      ) => {
+        const mod = isCreatorMod(username);
+        const label = mod ? `[MOD] ${username}` : username;
+        ctx.font = '600 12px Fredoka, Inter, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.78)';
+        ctx.fillText(label, cx + 1, topY + 1);
+        if (mod) {
+          const tw = Math.max(40, ctx.measureText(label).width);
+          const phase = (nowPerf * 0.14) % 360;
+          const grad = ctx.createLinearGradient(cx - tw / 2, 0, cx + tw / 2, 0);
+          grad.addColorStop(0, `hsl(${phase % 360}, 95%, 68%)`);
+          grad.addColorStop(0.25, `hsl(${(phase + 90) % 360}, 95%, 68%)`);
+          grad.addColorStop(0.5, `hsl(${(phase + 180) % 360}, 95%, 68%)`);
+          grad.addColorStop(0.75, `hsl(${(phase + 270) % 360}, 95%, 68%)`);
+          grad.addColorStop(1, `hsl(${(phase + 360) % 360}, 95%, 68%)`);
+          ctx.fillStyle = grad;
+        } else {
+          ctx.fillStyle = !w.invisibleLock && w.owner === username ? '#fde047' : fallbackColor;
+        }
+        ctx.fillText(label, cx, topY);
+      };
+
       // Draw Remote Online Players with smooth interpolation
       const activeRemoteIds = new Set<string>();
       for (const rp of remotePlayersRef.current) {
@@ -1412,20 +1846,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
         ctx.save();
         ctx.translate(cur.x + s.w / 2, cur.y + s.h);
-
-        if (rp.wearables.wings === 'frost_wings') {
-          const flap = Math.sin(nowPerf * 0.012) * 4;
-          ctx.fillStyle = '#93c5fd';
-          ctx.strokeStyle = '#1e3a8a';
-          ctx.lineWidth = 1.5;
-          ctx.beginPath();
-          ctx.moveTo(-rp.facing * 4, -22);
-          ctx.lineTo(-rp.facing * 20, -32 + flap);
-          ctx.lineTo(-rp.facing * 16, -14 + flap * 0.5);
-          ctx.closePath();
-          ctx.fill();
-          ctx.stroke();
-        }
+        drawBackGear(rp.wearables, rp.facing);
 
         ctx.fillStyle = '#334155';
         ctx.fillRect(-8, -9, 6, 9);
@@ -1446,39 +1867,14 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         ctx.fillRect(-3 + rEyeOffset, -30, 3, 4);
         ctx.fillRect(3 + rEyeOffset, -30, 3, 4);
 
-        if (rp.wearables.hat === 'winter_crown') {
-          ctx.fillStyle = '#38bdf8';
-          ctx.beginPath();
-          ctx.moveTo(-9, -34);
-          ctx.lineTo(-9, -42);
-          ctx.lineTo(-3, -37);
-          ctx.lineTo(0, -44);
-          ctx.lineTo(3, -37);
-          ctx.lineTo(9, -42);
-          ctx.lineTo(9, -34);
-          ctx.closePath();
-          ctx.fill();
-          ctx.stroke();
-        }
-
         ctx.fillStyle = '#fbd3b6';
         ctx.fillRect(rp.facing * 6, -20, 7, 6);
         ctx.strokeRect(rp.facing * 6, -20, 7, 6);
 
-        if (rp.wearables.tool === 'golden_pickaxe') {
-          ctx.fillStyle = '#78350f';
-          ctx.fillRect(rp.facing * 10, -27, 3, 14);
-          ctx.fillStyle = '#facc15';
-          ctx.fillRect(rp.facing * 7, -29, 10, 4);
-        }
+        drawHeadAndTool(rp.wearables, rp.facing, 0);
         ctx.restore();
 
-        ctx.font = '600 12px Fredoka, Inter, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.65)';
-        ctx.fillText(rp.username, cur.x + s.w / 2 + 1, cur.y - 12);
-        ctx.fillStyle = w.owner === rp.username ? '#fde047' : '#a7f3d0';
-        ctx.fillText(rp.username, cur.x + s.w / 2, cur.y - 13);
+        drawPlayerTag(cur.x + s.w / 2, cur.y - 13, rp.username, '#a7f3d0');
 
         const rBubble = chatBubblesRef.current[rp.username.toLowerCase()];
         if (rBubble && Date.now() < rBubble.until) {
@@ -1498,20 +1894,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         ctx.translate(footX, footY);
         ctx.scale(s.squashX, s.squashY);
 
-        // Frost Wings behind body
-        if (p.wearables.wings === 'frost_wings') {
-          const flap = Math.sin(nowPerf * 0.012) * 4;
-          ctx.fillStyle = '#93c5fd';
-          ctx.strokeStyle = '#1e3a8a';
-          ctx.lineWidth = 1.5;
-          ctx.beginPath();
-          ctx.moveTo(-s.facing * 4, -22);
-          ctx.lineTo(-s.facing * 20, -32 + flap);
-          ctx.lineTo(-s.facing * 16, -14 + flap * 0.5);
-          ctx.closePath();
-          ctx.fill();
-          ctx.stroke();
-        }
+        drawBackGear(p.wearables, s.facing);
 
         // Legs
         const stride = s.vx !== 0 && s.onGround ? Math.sin(s.walkPhase) * 4 : 0;
@@ -1537,44 +1920,18 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         ctx.fillRect(-3 + eyeOffset, -30, 3, 4);
         ctx.fillRect(3 + eyeOffset, -30, 3, 4);
 
-        // Winter Crown
-        if (p.wearables.hat === 'winter_crown') {
-          ctx.fillStyle = '#38bdf8';
-          ctx.beginPath();
-          ctx.moveTo(-9, -34);
-          ctx.lineTo(-9, -42);
-          ctx.lineTo(-3, -37);
-          ctx.lineTo(0, -44);
-          ctx.lineTo(3, -37);
-          ctx.lineTo(9, -42);
-          ctx.lineTo(9, -34);
-          ctx.closePath();
-          ctx.fill();
-          ctx.stroke();
-        }
-
-        // Punching Arm / Golden Pickaxe
+        // Punching Arm
         const punchExtend = s.punchTimer > 0 ? s.facing * 9 : 0;
         ctx.fillStyle = '#fbd3b6';
         ctx.fillRect(s.facing * 6 + punchExtend, -20, 7, 6);
         ctx.strokeRect(s.facing * 6 + punchExtend, -20, 7, 6);
 
-        if (p.wearables.tool === 'golden_pickaxe') {
-          ctx.fillStyle = '#78350f';
-          ctx.fillRect(s.facing * 10 + punchExtend, -27, 3, 14);
-          ctx.fillStyle = '#facc15';
-          ctx.fillRect(s.facing * 7 + punchExtend, -29, 10, 4);
-        }
+        drawHeadAndTool(p.wearables, s.facing, punchExtend);
 
         ctx.restore();
 
         // Player Name Tag
-        ctx.font = '600 12px Fredoka, Inter, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.65)';
-        ctx.fillText(p.username, s.px + s.w / 2 + 1, s.py - 12);
-        ctx.fillStyle = w.owner === p.username ? '#fde047' : '#ffffff';
-        ctx.fillText(p.username, s.px + s.w / 2, s.py - 13);
+        drawPlayerTag(s.px + s.w / 2, s.py - 13, p.username, '#ffffff');
 
         const myBubble = chatBubblesRef.current[p.username.toLowerCase()];
         if (myBubble && Date.now() < myBubble.until) {
@@ -1609,7 +1966,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       window.removeEventListener('mouseup', onMouseUp);
       canvas.removeEventListener('contextmenu', onContextMenu);
     };
-  }, [onHealthChange, onToast, onUpdateProfile, onWorldMutated]);
+  }, []);
 
   return (
     <div ref={containerRef} className="relative w-full h-full overflow-hidden select-none">

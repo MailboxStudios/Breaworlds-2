@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { ITEMS, SHOP_PRODUCTS, SPLICING_RECIPES } from '../game/items';
-import { PlayerProfile, WorldData, WorldSummary, WrenchTarget } from '../game/types';
+import { ITEMS, SHOP_PRODUCTS, SPLICING_RECIPES, ShopCategory } from '../game/items';
+import { isCreatorMod, PlayerProfile, WorldData, WorldSummary, WrenchTarget } from '../game/types';
 import worldLockImg from '../assets/images/breaworlds_world_lock_1796833436392.jpg';
 
 interface WorldModalProps {
@@ -98,20 +98,32 @@ interface ShopModalProps {
   onClose: () => void;
 }
 
+const SHOP_TABS: Array<{ id: ShopCategory; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'locks', label: 'Locks & Vending' },
+  { id: 'wings', label: 'Wings & Jetpacks' },
+  { id: 'gear', label: 'Hats & Tools' },
+  { id: 'packs', label: 'Packs' },
+];
+
 export const ShopModal: React.FC<ShopModalProps> = ({
   player,
   onBuyProduct,
   onToggleWearable,
   onClose,
 }) => {
+  const [category, setCategory] = useState<ShopCategory>('all');
+  const visibleProducts =
+    category === 'all' ? SHOP_PRODUCTS : SHOP_PRODUCTS.filter((p) => p.category === category);
+
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/65 p-4">
-      <div className="game-panel w-full max-w-2xl p-5 space-y-4">
+      <div className="game-panel w-full max-w-2xl p-5 space-y-3.5">
         <div className="flex items-center justify-between">
           <div>
             <h2 className="text-2xl font-bold text-white">Bitdawn Shop</h2>
             <p className="text-sm text-emerald-300 font-semibold tabular-nums">
-              Balance: {player.gems} Gems
+              Balance: {player.gems.toLocaleString()} Gems
             </p>
           </div>
           <button
@@ -123,8 +135,25 @@ export const ShopModal: React.FC<ShopModalProps> = ({
           </button>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[60vh] overflow-y-auto pr-1">
-          {SHOP_PRODUCTS.map((prod) => {
+        <div className="flex flex-wrap gap-1.5">
+          {SHOP_TABS.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setCategory(t.id)}
+              className={`px-3 py-1.5 text-xs font-bold rounded-[3px] cursor-pointer whitespace-nowrap ${
+                category === t.id
+                  ? 'bg-[#2d3e52] border-2 border-[#f3e6b3] text-[#f3e6b3]'
+                  : 'game-btn'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[58vh] overflow-y-auto pr-1">
+          {visibleProducts.map((prod) => {
             const ownedWearable =
               prod.wearableId && (player.inventory[prod.wearableId] || 0) > 0;
             const isEquipped =
@@ -132,6 +161,7 @@ export const ShopModal: React.FC<ShopModalProps> = ({
               prod.wearableId &&
               player.wearables[prod.wearableSlot] === prod.wearableId;
             const canAfford = player.gems >= prod.price;
+            const previewItem = ITEMS[prod.wearableId || Object.keys(prod.rewardItems)[0]];
 
             return (
               <div
@@ -148,13 +178,21 @@ export const ShopModal: React.FC<ShopModalProps> = ({
                     />
                   ) : (
                     <div
-                      className="w-11 h-11 rounded-[3px] border border-[#3d3e47] shrink-0"
+                      className="w-11 h-11 rounded-[3px] border border-[#3d3e47] shrink-0 flex items-center justify-center text-xs font-bold text-slate-950"
                       style={{
-                        backgroundColor:
-                          ITEMS[prod.wearableId || Object.keys(prod.rewardItems)[0]]?.color ||
-                          '#38bdf8',
+                        backgroundColor: previewItem?.color || '#38bdf8',
                       }}
-                    />
+                    >
+                      {previewItem?.wingStyle === 'jetpack'
+                        ? 'JP'
+                        : previewItem?.wingStyle === 'wings'
+                        ? 'WG'
+                        : previewItem?.category === 'lock'
+                        ? 'LK'
+                        : previewItem?.category === 'vending'
+                        ? 'VM'
+                        : ''}
+                    </div>
                   )}
                   <div>
                     <div className="text-base font-bold text-white">{prod.name}</div>
@@ -343,23 +381,54 @@ export const PauseModal: React.FC<PauseModalProps> = ({
 interface WrenchModalProps {
   target: WrenchTarget;
   world: WorldData;
-  currentUsername: string;
-  currentGems: number;
+  player: PlayerProfile;
   onUpdateWorldSettings: (updater: (prev: WorldData) => WorldData) => void;
   onWhisperPlayer: (username: string) => void;
+  onQuickCommand: (cmdText: string) => void;
+  onConfigureVending: (
+    tx: number,
+    ty: number,
+    payload: { action: 'stock' | 'withdraw'; itemId?: string; addStock?: number; priceGems?: number },
+  ) => void;
+  onBuyVending: (tx: number, ty: number, qty: number) => void;
+  onSaveSign: (tx: number, ty: number, text: string) => void;
   onClose: () => void;
 }
 
 export const WrenchModal: React.FC<WrenchModalProps> = ({
   target,
   world,
-  currentUsername,
-  currentGems,
+  player,
   onUpdateWorldSettings,
   onWhisperPlayer,
+  onQuickCommand,
+  onConfigureVending,
+  onBuyVending,
+  onSaveSign,
   onClose,
 }) => {
+  const currentUsername = player.username;
+  const currentGems = player.gems;
+  const isViewerMod =
+    currentUsername.toLowerCase() === 'mailbox' || currentUsername.toLowerCase() === 'bitdawn';
   const [accessInput, setAccessInput] = useState('');
+  const [showVendingTab, setShowVendingTab] = useState(target.kind === 'vending');
+  const [buyQty, setBuyQty] = useState(1);
+
+  const sellableItems = Object.entries(player.inventory).filter(
+    ([id, qty]) => id !== 'fist' && id !== 'wrench' && qty > 0 && ITEMS[id],
+  );
+  const existingVend =
+    target.kind === 'vending' || (target.kind === 'small_lock' && target.lockId === 'vending_lock')
+      ? world.vendingMachines?.[`${target.tx},${target.ty}`]
+      : undefined;
+
+  const [vendItemId, setVendItemId] = useState<string>(
+    existingVend?.itemId || sellableItems[0]?.[0] || '',
+  );
+  const [vendAddStock, setVendAddStock] = useState<number>(1);
+  const [vendPrice, setVendPrice] = useState<number>(existingVend?.priceGems || 10);
+  const [signDraft, setSignDraft] = useState<string>(target.kind === 'sign' ? target.text : '');
 
   if (target.kind === 'player') {
     const isFounder =
@@ -373,10 +442,14 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
         <div className="game-panel w-full max-w-md p-5 space-y-4">
           <div className="flex items-center justify-between">
             <div>
-              <h2 className="text-2xl font-bold text-white">{target.username}</h2>
+              <h2 className={isFounder ? 'text-2xl font-bold rainbow-name' : 'text-2xl font-bold text-white'}>
+                {isFounder ? `[MOD] ${target.username}` : target.username}
+              </h2>
               <p className="text-xs text-[#f3e6b3] font-sans">
-                {isFounder ? 'Studio Founder' : 'Breaworlds Builder'} ·{' '}
-                {world.owner === target.username ? `Owner of ${world.name}` : `Visiting ${world.name}`}
+                {isFounder ? 'Creator · Studio Mod' : 'Breaworlds Builder'} ·{' '}
+                {world.owner === target.username && (!world.invisibleLock || target.isSelf || isViewerMod)
+                  ? `Owner of ${world.name}`
+                  : `Visiting ${world.name}`}
               </p>
             </div>
             <button
@@ -394,7 +467,7 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
               <span className="text-slate-100 font-semibold">{hatName}</span>
             </div>
             <div className="flex justify-between">
-              <span className="text-slate-400">Wings</span>
+              <span className="text-slate-400">Wings / Pack</span>
               <span className="text-slate-100 font-semibold">{wingsName}</span>
             </div>
             <div className="flex justify-between">
@@ -404,22 +477,287 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
             {target.isSelf && (
               <div className="flex justify-between pt-1 border-t border-[#282a34]">
                 <span className="text-slate-400">Gems</span>
-                <span className="text-emerald-300 font-mono font-bold tabular-nums">{currentGems}</span>
+                <span className="text-emerald-300 font-mono font-bold tabular-nums">
+                  {currentGems.toLocaleString()}
+                </span>
               </div>
             )}
           </div>
 
           {!target.isSelf && (
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onWhisperPlayer(target.username);
+                }}
+                className="w-full h-10 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 border-2 border-emerald-900 font-bold text-white cursor-pointer"
+              >
+                Whisper {target.username}
+              </button>
+              {!isFounder && (
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onQuickCommand(`/kick ${target.username}`);
+                    }}
+                    className="game-btn flex-1 h-9 px-3 rounded-[3px] text-xs font-bold cursor-pointer"
+                  >
+                    Kick
+                  </button>
+                  {isViewerMod && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onQuickCommand(`/kill ${target.username}`);
+                        }}
+                        className="game-btn flex-1 h-9 px-3 rounded-[3px] text-xs font-bold cursor-pointer"
+                      >
+                        Zap (/kill)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onQuickCommand(`/mute ${target.username} 10`);
+                        }}
+                        className="game-btn flex-1 h-9 px-3 rounded-[3px] text-xs font-bold cursor-pointer"
+                      >
+                        Mute 10m
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onQuickCommand(`/ban ${target.username}`);
+                        }}
+                        className="px-3 h-9 rounded-[3px] bg-rose-900/90 hover:bg-rose-800 border border-rose-950 text-xs font-bold text-rose-100 cursor-pointer"
+                      >
+                        Ban
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (
+    target.kind === 'vending' ||
+    (target.kind === 'small_lock' && target.lockId === 'vending_lock' && showVendingTab)
+  ) {
+    const vend = world.vendingMachines?.[`${target.tx},${target.ty}`];
+    const owner = vend?.owner || target.owner;
+    const isOwner = owner === currentUsername || isViewerMod;
+    const stockItem = vend?.itemId ? ITEMS[vend.itemId] : null;
+    const activeItemChoice = vend?.itemId && vend.stock > 0 ? vend.itemId : vendItemId;
+    const ownedOfChoice = activeItemChoice ? player.inventory[activeItemChoice] || 0 : 0;
+
+    return (
+      <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/65 p-4">
+        <div className="game-panel w-full max-w-md p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-2xl font-bold text-white">
+                {target.kind === 'small_lock' ? 'Vending Lock Shop' : 'Vending Machine'}
+              </h2>
+              <p className="text-xs text-[#f3e6b3] font-sans">Owner: {owner}</p>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {target.kind === 'small_lock' && (
+                <button
+                  type="button"
+                  onClick={() => setShowVendingTab(false)}
+                  className="game-btn px-2.5 py-1 text-xs font-bold rounded-[3px] cursor-pointer"
+                >
+                  Lock Access
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onClose}
+                className="game-btn px-3 py-1 text-sm font-bold rounded-[3px] cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+
+          <div className="p-3 bg-[#14151a] border border-[#282a34] rounded-[3px] space-y-1.5 text-sm font-sans">
+            <div className="flex justify-between">
+              <span className="text-slate-400">Item For Sale</span>
+              <span className="text-white font-bold">{stockItem ? stockItem.name : 'Empty'}</span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-400">In Stock</span>
+              <span className="text-amber-300 font-mono font-bold tabular-nums">
+                {vend?.stock || 0}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-400">Price Each</span>
+              <span className="text-emerald-300 font-mono font-bold tabular-nums">
+                {vend?.priceGems || 0} Gems
+              </span>
+            </div>
+          </div>
+
+          {stockItem && (vend?.stock || 0) > 0 && (
+            <div className="flex items-center gap-2">
+              <input
+                type="number"
+                min={1}
+                max={Math.min(99, vend!.stock)}
+                value={buyQty}
+                onChange={(e) => setBuyQty(Math.max(1, Math.min(vend!.stock, Number(e.target.value) || 1)))}
+                className="game-input w-20 h-10 px-2.5 text-sm font-mono font-bold rounded-[3px]"
+              />
+              <button
+                type="button"
+                disabled={currentGems < vend!.priceGems * buyQty}
+                onClick={() => onBuyVending(target.tx, target.ty, buyQty)}
+                className="flex-1 h-10 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 border-2 border-emerald-900 font-bold text-white text-sm cursor-pointer disabled:opacity-50"
+              >
+                Buy {buyQty} · {(vend!.priceGems * buyQty).toLocaleString()} Gems
+              </button>
+            </div>
+          )}
+
+          {isOwner && (
+            <div className="pt-3 border-t border-[#282a34] space-y-2.5">
+              <p className="text-xs font-sans text-slate-300 font-semibold">Owner Stocking</p>
+              {!(vend?.itemId && vend.stock > 0) && (
+                <select
+                  value={activeItemChoice}
+                  onChange={(e) => setVendItemId(e.target.value)}
+                  className="game-input w-full h-10 px-2.5 text-sm rounded-[3px]"
+                >
+                  {sellableItems.length === 0 ? (
+                    <option value="">No items in bag to sell</option>
+                  ) : (
+                    sellableItems.map(([id, qty]) => (
+                      <option key={id} value={id}>
+                        {ITEMS[id]?.name} (Own: {qty})
+                      </option>
+                    ))
+                  )}
+                </select>
+              )}
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="text-[11px] text-slate-400 font-sans block mb-1">
+                    Add Qty (Own {ownedOfChoice})
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={ownedOfChoice}
+                    value={vendAddStock}
+                    onChange={(e) => setVendAddStock(Math.max(0, Number(e.target.value) || 0))}
+                    className="game-input w-full h-9 px-2.5 text-sm font-mono rounded-[3px]"
+                  />
+                </div>
+                <div>
+                  <label className="text-[11px] text-slate-400 font-sans block mb-1">
+                    Price (Gems)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100000}
+                    value={vendPrice}
+                    onChange={(e) => setVendPrice(Math.max(1, Number(e.target.value) || 1))}
+                    className="game-input w-full h-9 px-2.5 text-sm font-mono rounded-[3px]"
+                  />
+                </div>
+              </div>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={!activeItemChoice}
+                  onClick={() =>
+                    onConfigureVending(target.tx, target.ty, {
+                      action: 'stock',
+                      itemId: activeItemChoice,
+                      addStock: Math.min(ownedOfChoice, vendAddStock),
+                      priceGems: vendPrice,
+                    })
+                  }
+                  className="game-btn flex-1 h-9 rounded-[3px] text-xs font-bold cursor-pointer disabled:opacity-50"
+                >
+                  Save &amp; Stock
+                </button>
+                {vend && vend.stock > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onConfigureVending(target.tx, target.ty, { action: 'withdraw' })
+                    }
+                    className="px-3 h-9 rounded-[3px] bg-amber-700 hover:bg-amber-600 border border-amber-950 text-xs font-bold text-white cursor-pointer"
+                  >
+                    Withdraw All
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (target.kind === 'sign') {
+    const canEditSign = !world.owner || world.owner === currentUsername || (world.worldAccess || []).includes(currentUsername);
+    return (
+      <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/65 p-4">
+        <div className="game-panel w-full max-w-md p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-xl font-bold text-white">Wooden Sign</h2>
             <button
               type="button"
-              onClick={() => {
-                onClose();
-                onWhisperPlayer(target.username);
-              }}
-              className="w-full h-10 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 border-2 border-emerald-900 font-bold text-white cursor-pointer"
+              onClick={onClose}
+              className="game-btn px-3 py-1 text-sm font-bold rounded-[3px] cursor-pointer"
             >
-              Whisper {target.username}
+              Close
             </button>
+          </div>
+          {canEditSign ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                onSaveSign(target.tx, target.ty, signDraft);
+                onClose();
+              }}
+              className="space-y-3"
+            >
+              <input
+                type="text"
+                maxLength={120}
+                value={signDraft}
+                onChange={(e) => setSignDraft(e.target.value)}
+                placeholder="Write a message for visitors..."
+                className="game-input w-full h-11 px-3 text-sm rounded-[3px]"
+              />
+              <button
+                type="submit"
+                className="w-full h-10 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 border-2 border-emerald-900 font-bold text-white text-sm cursor-pointer"
+              >
+                Save Sign
+              </button>
+            </form>
+          ) : (
+            <div className="p-3 bg-[#14151a] border border-[#282a34] rounded-[3px] text-sm text-amber-200 font-sans">
+              {target.text || 'This sign is blank.'}
+            </div>
           )}
         </div>
       </div>
@@ -428,6 +766,11 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
 
   if (target.kind === 'world_lock' || target.kind === 'small_lock') {
     const isWorldLock = target.kind === 'world_lock';
+    const isInvisible = isWorldLock && Boolean(world.invisibleLock);
+    const lockName = isInvisible
+      ? 'Invisible Studio Lock'
+      : ITEMS[target.lockId]?.name || (isWorldLock ? 'World Lock' : 'Small Lock');
+    const areaSpan = target.kind === 'small_lock' ? target.radius * 2 + 1 : 0;
     const isOwner = target.owner === currentUsername;
     const accessList = isWorldLock
       ? world.worldAccess || []
@@ -482,21 +825,44 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
         <div className="game-panel w-full max-w-md p-5 space-y-4">
           <div className="flex items-center justify-between">
             <div>
-              <h2 className="text-2xl font-bold text-white">
-                {isWorldLock ? 'World Lock' : 'Small Lock'}
-              </h2>
+              <h2 className="text-2xl font-bold text-white">{lockName}</h2>
               <p className="text-xs text-[#f3e6b3] font-sans">
-                {target.owner ? `Owned by ${target.owner}` : 'Unclaimed'} ·{' '}
-                {isWorldLock ? 'Protects Entire World' : 'Protects 9x9 Area'}
+                {target.owner ? (
+                  <>
+                    Owned by{' '}
+                    <span className={isCreatorMod(target.owner) ? 'font-bold rainbow-name' : ''}>
+                      {target.owner}
+                    </span>
+                  </>
+                ) : (
+                  'Unclaimed'
+                )}{' '}
+                ·{' '}
+                {isInvisible
+                  ? 'Hidden from visitors — looks open, truly locked!'
+                  : isWorldLock
+                  ? 'Protects Entire World'
+                  : `Protects ${areaSpan}x${areaSpan} Area`}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={onClose}
-              className="game-btn px-3 py-1 text-sm font-bold rounded-[3px] cursor-pointer"
-            >
-              Close
-            </button>
+            <div className="flex items-center gap-1.5">
+              {target.kind === 'small_lock' && target.lockId === 'vending_lock' && (
+                <button
+                  type="button"
+                  onClick={() => setShowVendingTab(true)}
+                  className="px-2.5 py-1 text-xs font-bold rounded-[3px] bg-emerald-700 hover:bg-emerald-600 text-white cursor-pointer"
+                >
+                  Vending Shop
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onClose}
+                className="game-btn px-3 py-1 text-sm font-bold rounded-[3px] cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
           </div>
 
           {isOwner ? (
@@ -762,18 +1128,24 @@ export const BackpackModal: React.FC<BackpackModalProps> = ({
   onOpenItemAction,
   onClose,
 }) => {
+  const [query, setQuery] = useState('');
+  const q = query.trim().toLowerCase();
   const entries = Object.entries(player.inventory)
-    .filter(([id, count]) => id !== 'fist' && id !== 'wrench' && count > 0 && ITEMS[id])
+    .filter(([id, count]) => {
+      if (id === 'fist' || id === 'wrench' || count <= 0 || !ITEMS[id]) return false;
+      if (!q) return true;
+      return ITEMS[id].name.toLowerCase().includes(q) || id.toLowerCase().includes(q);
+    })
     .sort(([a], [b]) => ITEMS[a].name.localeCompare(ITEMS[b].name));
 
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/65 p-4">
-      <div className="game-panel w-full max-w-2xl p-5 space-y-4">
+      <div className="game-panel w-full max-w-2xl p-5 space-y-3.5">
         <div className="flex items-center justify-between">
           <div>
             <h2 className="text-2xl font-bold text-white">Backpack</h2>
             <p className="text-xs text-slate-300 font-sans">
-              Equip wearables, hold items in your hand, or drop and trash extras.
+              Equip wings, jetpacks &amp; hats, hold items in your hand, or drop and trash extras.
             </p>
           </div>
           <button
@@ -785,23 +1157,26 @@ export const BackpackModal: React.FC<BackpackModalProps> = ({
           </button>
         </div>
 
+        <input
+          type="text"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Filter backpack items..."
+          className="game-input w-full h-9 px-3 text-sm rounded-[3px]"
+        />
+
         {entries.length === 0 ? (
           <p className="text-sm text-slate-300 font-sans py-6 text-center">
-            Your backpack has no extra blocks or seeds yet. Break blocks or visit the Shop!
+            {q
+              ? `No items matching "${query}".`
+              : 'Your backpack has no extra blocks or seeds yet. Break blocks or visit the Shop!'}
           </p>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[60vh] overflow-y-auto pr-1">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[56vh] overflow-y-auto pr-1">
             {entries.map(([id, count]) => {
               const item = ITEMS[id];
               const isSelected = selectedItemId === id;
-              const wearableSlot =
-                id === 'winter_crown'
-                  ? 'hat'
-                  : id === 'frost_wings'
-                  ? 'wings'
-                  : id === 'golden_pickaxe'
-                  ? 'tool'
-                  : null;
+              const wearableSlot = item.wearableSlot || null;
               const isEquipped = wearableSlot ? player.wearables[wearableSlot] === id : false;
 
               return (
@@ -833,7 +1208,11 @@ export const BackpackModal: React.FC<BackpackModalProps> = ({
                       <button
                         type="button"
                         onClick={() => onToggleWearable(wearableSlot, id)}
-                        className="game-btn px-2.5 py-1 text-xs font-bold rounded-[3px] cursor-pointer"
+                        className={`px-2.5 py-1 text-xs font-bold rounded-[3px] cursor-pointer ${
+                          isEquipped
+                            ? 'bg-amber-600 hover:bg-amber-500 text-white border border-amber-900'
+                            : 'game-btn'
+                        }`}
                       >
                         {isEquipped ? 'Unequip' : 'Equip'}
                       </button>

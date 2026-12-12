@@ -5,6 +5,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-windows-exe:
     runs-on: windows-latest
@@ -34,3 +37,14 @@ jobs:
           path: |
             Breaworlds 2.exe
             install-and-play.bat
+
+      - name: Publish Breaworlds 2.exe GitHub Release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if (gh release view latest > $null 2>&1) {
+            gh release upload latest "Breaworlds 2.exe" "install-and-play.bat" --clobber
+          } else {
+            gh release create latest "Breaworlds 2.exe" "install-and-play.bat" --title "Breaworlds 2 Windows Launcher" --notes "Latest Windows .exe launcher for Breaworlds 2."
+          }
