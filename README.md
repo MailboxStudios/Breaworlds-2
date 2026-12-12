@@ -53,26 +53,27 @@ Breaworlds 2 is an online game powered by `server.ts` (`/api/register`, `/api/lo
 
 This repo includes `.github/workflows/pages.yml` for GitHub Actions verification and GitHub Pages routing on pushes to `main`.
 
-### Option 2: Download ZIP or Clone with Git (One-Click Launcher)
+### Option 2: Download ZIP, Clone with Git, or Download `Breaworlds 2.exe`
 
-Anyone who downloads your repository as a **ZIP** (`Code → Download ZIP` on GitHub) or clones it via Git can launch the game with one click:
+Anyone who downloads your repository as a **ZIP** (`Code → Download ZIP` on GitHub) or clones it via Git can generate and play the standalone **Breaworlds 2.exe** desktop launcher with one click (and GitHub Actions also builds `Breaworlds-2-Windows-Exe` automatically):
 
 ```bash
 git clone https://github.com/<your-username>/<your-repo>.git
 cd <your-repo>
 ```
 
-- **Windows**: Double-click `install-and-play.bat` to launch directly into the online game.
+- **Windows**: Double-click `install-and-play.bat` — runs `npm install`, builds `Breaworlds 2.exe`, and launches the standalone **Breaworlds 2** game window connected online.
 - **macOS / Linux**: Run `chmod +x install-and-play.sh && ./install-and-play.sh`.
 
 ### Manual Terminal Commands
 
 ```bash
 npm install
-npm run dev      # Starts Express + Vite server
-npm run build    # Builds static dist/ bundle
-npm start        # Runs production server
-npm run lint     # TypeScript check
+npm run dev       # Starts Express + Vite server
+npm run build     # Builds static dist/ bundle
+npm run build:exe # Builds Breaworlds 2.exe (Windows)
+npm start         # Runs production server
+npm run lint      # TypeScript check
 ```
 
 ---

@@ -1,0 +1,36 @@
+name: Build Breaworlds 2 Windows EXE
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies and verify build
+        run: |
+          npm install --no-audit --no-fund
+          npm run lint
+          npm run build
+
+      - name: Compile Breaworlds 2.exe
+        shell: powershell
+        run: ./desktop/build-exe.ps1
+
+      - name: Upload Breaworlds 2.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Breaworlds-2-Windows-Exe
+          path: |
+            Breaworlds 2.exe
+            install-and-play.bat

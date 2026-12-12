@@ -618,8 +618,17 @@ export default function App() {
 
       try {
         const pos = playerPosRef.current;
-        const dropX = pos.x + 12 + pos.facing * 44;
-        const dropY = pos.y + 18;
+        const aheadX = pos.x + 12 + pos.facing * 44;
+        const aheadY = pos.y + 18;
+        const aheadTx = Math.floor(aheadX / 36);
+        const aheadTy = Math.floor(aheadY / 36);
+        const aheadTileId =
+          aheadTx >= 0 && aheadTy >= 0 && aheadTx < world.width && aheadTy < world.height
+            ? world.tiles[aheadTy * world.width + aheadTx]
+            : 'bedrock';
+        const aheadBlocked = Boolean(aheadTileId && aheadTileId !== 'air' && ITEMS[aheadTileId]?.solid);
+        const dropX = aheadBlocked ? pos.x + 12 : aheadX;
+        const dropY = aheadBlocked ? pos.y + 18 : aheadY;
         const res = await fetch(`/api/worlds/${encodeURIComponent(world.name)}/drop`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

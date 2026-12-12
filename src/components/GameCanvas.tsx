@@ -90,6 +90,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   const onPositionBroadcastRef = useRef(onPositionBroadcast);
   const onWrenchInspectRef = useRef(onWrenchInspect);
   const onPickupWorldDropRef = useRef(onPickupWorldDrop);
+  const heldKeysRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     worldRef.current = world;
@@ -105,6 +106,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
   useEffect(() => {
     pausedRef.current = paused;
+    if (paused) {
+      heldKeysRef.current.clear();
+      simRef.current.mouseDownLeft = false;
+      simRef.current.mouseDownRight = false;
+    }
   }, [paused]);
 
   useEffect(() => {
@@ -213,7 +219,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     let lastSentY = -999;
     let lastSentFacing: 1 | -1 = 1;
 
-    const heldKeys = new Set<string>();
+    const heldKeys = heldKeysRef.current;
     let jumpJustPressed = false;
     let punchJustPressed = false;
 
@@ -1370,12 +1376,14 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       const hoverTy = Math.floor((s.mouseY + s.camY) / TILE_SIZE);
       const playerCenterX = (s.px + s.w / 2) / TILE_SIZE;
       const playerCenterY = (s.py + s.h / 2) / TILE_SIZE;
+      const isWrenchSelected = selectedItemRef.current === 'wrench';
       if (
         hoverTx >= 0 &&
         hoverTy >= 0 &&
         hoverTx < w.width &&
         hoverTy < w.height &&
-        Math.hypot(hoverTx + 0.5 - playerCenterX, hoverTy + 0.5 - playerCenterY) <= REACH_TILES
+        (isWrenchSelected ||
+          Math.hypot(hoverTx + 0.5 - playerCenterX, hoverTy + 0.5 - playerCenterY) <= REACH_TILES)
       ) {
         const treeAtHover = w.trees.find((t) => t.x === hoverTx && t.y === hoverTy);
         const sel = ITEMS[selectedItemRef.current];
@@ -1384,7 +1392,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           treeAtHover &&
           Boolean(findSpliceRecipe(treeAtHover.seedId, sel.id));
 
-        ctx.strokeStyle = canSpliceHere ? '#facc15' : 'rgba(255, 255, 255, 0.78)';
+        ctx.strokeStyle = isWrenchSelected
+          ? '#38bdf8'
+          : canSpliceHere
+          ? '#facc15'
+          : 'rgba(255, 255, 255, 0.78)';
         ctx.lineWidth = canSpliceHere ? 3 : 2;
         ctx.strokeRect(hoverTx * TILE_SIZE + 1, hoverTy * TILE_SIZE + 1, TILE_SIZE - 2, TILE_SIZE - 2);
       }
