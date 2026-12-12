@@ -15,7 +15,7 @@ namespace Breaworlds2Launcher
 {
     internal static class Program
     {
-        private const string LiveGameUrl = "https://breaworlds.ai.studio";
+        private const string LiveGameUrl = "https://ais-pre-5ii74it4uyumlwco4ilz67-1032899516452.europe-west2.run.app";
         private const string LocalGameUrl = "http://127.0.0.1:3000";
 
         [STAThread]

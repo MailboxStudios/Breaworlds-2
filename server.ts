@@ -1638,6 +1638,56 @@ async function startServer() {
     res.download(exePath, 'Breaworlds 2.exe');
   });
 
+  const resolveAndroidApk = async (): Promise<string | null> => {
+    const candidates = [
+      path.join(__dirname, 'Breaworlds 2.apk'),
+      path.join(__dirname, 'Breaworlds-2.apk'),
+      path.join(DATA_DIR, 'Breaworlds 2.apk'),
+      path.join(__dirname, 'android', 'app', 'build', 'outputs', 'apk', 'release', 'Breaworlds 2.apk'),
+      path.join(__dirname, 'android', 'app', 'build', 'outputs', 'apk', 'debug', 'Breaworlds 2.apk'),
+      path.join(__dirname, 'android', 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk'),
+    ];
+    for (const p of candidates) {
+      try {
+        const st = await fs.stat(p);
+        if (st.size > 1024) return p;
+      } catch {
+        // try next candidate
+      }
+    }
+    return null;
+  };
+
+  app.get('/api/download/status', async (_req, res) => {
+    const localApk = await resolveAndroidApk();
+    const externalApkUrl = process.env.ANDROID_APK_URL?.trim() || null;
+    res.json({
+      exeAvailable: true,
+      apkAvailable: Boolean(localApk || externalApkUrl),
+      apkSource: localApk ? 'local' : externalApkUrl ? 'release' : 'source',
+    });
+  });
+
+  app.get(['/api/download/apk', '/download/breaworlds2.apk', '/Breaworlds%202.apk'], async (_req, res) => {
+    const localApk = await resolveAndroidApk();
+    if (localApk) {
+      res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.download(localApk, 'Breaworlds 2.apk');
+      return;
+    }
+    const externalApkUrl = process.env.ANDROID_APK_URL?.trim();
+    if (externalApkUrl) {
+      res.redirect(302, externalApkUrl);
+      return;
+    }
+    res.status(404).json({
+      available: false,
+      error:
+        'Signed Breaworlds 2.apk has not been attached on this host yet. Build via GitHub Actions ("Build Breaworlds 2 Android APK") or android/build-apk.bat.',
+    });
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

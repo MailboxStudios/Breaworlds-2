@@ -2,7 +2,7 @@ import { existsSync } from 'fs';
 import { join } from 'path';
 import { spawn } from 'child_process';
 
-const LIVE_URL = 'https://breaworlds.ai.studio';
+const LIVE_URL = 'https://ais-pre-5ii74it4uyumlwco4ilz67-1032899516452.europe-west2.run.app';
 const LOCAL_URL = 'http://127.0.0.1:3000';
 
 async function resolveGameUrl(): Promise<string> {

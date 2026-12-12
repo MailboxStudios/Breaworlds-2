@@ -11,6 +11,7 @@ import {
   WrenchModal,
 } from './components/GameModals';
 import { ChatOverlay } from './components/ChatOverlay';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { ITEMS, SHOP_PRODUCTS, SPLICING_RECIPES } from './game/items';
 import { gameAudio } from './game/audio';
 import {
@@ -1345,11 +1346,14 @@ export default function App() {
 
   if (phase === 'TITLE_MENU' || !world) {
     return (
-      <TitlePortal
-        onStartGame={handleStartFromPortal}
-        existingPlayer={authToken ? player : null}
-        existingToken={authToken}
-      />
+      <>
+        <TitlePortal
+          onStartGame={handleStartFromPortal}
+          existingPlayer={authToken ? player : null}
+          existingToken={authToken}
+        />
+        <OfflineIndicator />
+      </>
     );
   }
 
@@ -1537,7 +1541,7 @@ export default function App() {
 
         {/* Bottom-Center Hotbar + Drop/Trash Quick Actions */}
         <div className="self-center flex flex-col items-center gap-1.5">
-          <div className="pointer-events-auto flex items-center gap-1.5 p-1.5 bg-[#18181d]/92 border-2 border-[#3d3e47] rounded-[3px] shadow-lg overflow-x-auto max-w-[95vw]">
+          <div className="pointer-events-auto flex items-center gap-1.5 p-1.5 bg-[#18181d]/92 border-2 border-[#3d3e47] rounded-[3px] shadow-lg overflow-x-auto max-w-[52vw] sm:max-w-[66vw] md:max-w-[95vw]">
             {hotbarItems.map((slot, idx) => {
               const item = ITEMS[slot.id];
               if (!item) return null;

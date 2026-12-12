@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1e2a4a"/>
+      <stop offset="100%" stop-color="#111728"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fde047"/>
+      <stop offset="100%" stop-color="#eab308"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="96" fill="url(#sky)"/>
+  <rect x="76" y="136" width="360" height="270" rx="22" fill="#5c3d28" stroke="#181b28" stroke-width="14"/>
+  <rect x="76" y="136" width="360" height="72" rx="18" fill="#e2f2ff"/>
+  <rect x="76" y="182" width="360" height="26" fill="#9bd4ff"/>
+  <polygon points="256,88 332,164 256,240 180,164" fill="#38bdf8" stroke="#0c4a6e" stroke-width="12"/>
+  <polygon points="256,110 304,164 256,218 208,164" fill="#bae6fd"/>
+  <rect x="192" y="256" width="128" height="110" rx="12" fill="url(#gold)" stroke="#713f12" stroke-width="12"/>
+  <circle cx="256" cy="306" r="18" fill="#713f12"/>
+  <rect x="246" y="314" width="20" height="28" rx="4" fill="#713f12"/>
+</svg>

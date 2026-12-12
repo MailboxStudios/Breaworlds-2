@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { BreaworldsLogo } from './BreaworldsLogo';
+import { PWAInstallButton } from './PWAInstallButton';
+import { usePWAInstall } from '../hooks/usePWAInstall';
 import { gameAudio } from '../game/audio';
 import { PlayerProfile } from '../game/types';
 
@@ -67,6 +69,7 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
   const [generatedToken, setGeneratedToken] = useState<string | null>(null);
   const [backdropFailed, setBackdropFailed] = useState(false);
   const [retrying, setRetrying] = useState(false);
+  const { isInstallable, isIOS, install } = usePWAInstall();
 
   const checkConnection = React.useCallback(async () => {
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -637,16 +640,57 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                 <p className="text-xs text-slate-300/90 font-sans">
-                  WASD / Arrows Move · Space Jump · Click Break &amp; Build · 1-9 Hotbar
+                  WASD / Arrows / Touch Move · Space Jump · Tap / Click Act
                 </p>
-                <a
-                  href="/api/download/exe"
-                  download="Breaworlds 2.exe"
-                  onClick={() => setBannerStatus('Downloading Breaworlds 2.exe for Windows...')}
-                  className="game-btn px-3 py-1 rounded-[3px] text-xs font-bold whitespace-nowrap shrink-0 inline-flex items-center gap-1.5"
-                >
-                  <span>Download .exe (Win)</span>
-                </a>
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  <a
+                    href="/api/download/exe"
+                    download="Breaworlds 2.exe"
+                    onClick={() => setBannerStatus('Downloading Breaworlds 2.exe for PC (Windows)...')}
+                    className="game-btn px-2.5 py-1 rounded-[3px] text-xs font-bold whitespace-nowrap inline-flex items-center"
+                  >
+                    Download PC (.exe)
+                  </a>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const r = await fetch('/api/download/status', { cache: 'no-store' });
+                        const d = await r.json().catch(() => ({}));
+                        if (d?.apkAvailable) {
+                          setBannerStatus('Downloading Breaworlds 2.apk for Android...');
+                          const link = document.createElement('a');
+                          link.href = '/api/download/apk';
+                          link.download = 'Breaworlds 2.apk';
+                          document.body.appendChild(link);
+                          link.click();
+                          link.remove();
+                          return;
+                        }
+                      } catch {
+                        // handled below
+                      }
+                      if (isInstallable) {
+                        const installed = await install();
+                        if (installed) {
+                          setBannerStatus('Breaworlds 2 installed on your device!');
+                          return;
+                        }
+                      }
+                      setBannerStatus('Android app & signed APK project ready.');
+                      setFeedback({
+                        message: isIOS
+                          ? 'On mobile browser, tap Share -> Add to Home Screen to install Breaworlds 2, or build the signed Breaworlds 2.apk via GitHub Actions / android/build-apk.bat.'
+                          : 'Tap your browser menu -> "Install app / Add to Home screen" to install Breaworlds 2 on Android right now, or build the signed Breaworlds 2.apk via GitHub Actions ("Build Breaworlds 2 Android APK") / android/build-apk.bat.',
+                        type: 'info',
+                      });
+                    }}
+                    className="game-btn px-2.5 py-1 rounded-[3px] text-xs font-bold whitespace-nowrap cursor-pointer inline-flex items-center"
+                  >
+                    Download Android (.apk)
+                  </button>
+                  <PWAInstallButton />
+                </div>
               </div>
             </div>
           </aside>

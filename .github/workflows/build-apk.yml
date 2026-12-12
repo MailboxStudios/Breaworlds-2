@@ -1,0 +1,66 @@
+name: Build Breaworlds 2 Android APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Generate signing keystore for release APK
+        run: |
+          keytool -genkeypair -v \
+            -keystore android/app/breaworlds2-release.jks \
+            -storepass breaworlds2 \
+            -keypass breaworlds2 \
+            -alias breaworlds2 \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Breaworlds 2, O=Bitdawn Studios, C=US"
+
+      - name: Build signed release APK
+        working-directory: android
+        run: gradle :app:assembleRelease --no-daemon
+
+      - name: Prepare APK outputs
+        run: |
+          cp "android/app/build/outputs/apk/release/Breaworlds 2.apk" "Breaworlds 2.apk"
+          cp "android/app/build/outputs/apk/release/Breaworlds 2.apk" "Breaworlds-2.apk"
+
+      - name: Upload Breaworlds 2.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Breaworlds-2-Android-Apk
+          path: |
+            Breaworlds 2.apk
+
+      - name: Publish Breaworlds 2.apk to latest GitHub Release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest "Breaworlds-2.apk" --clobber
+          else
+            gh release create latest "Breaworlds-2.apk" --title "Breaworlds 2 Downloads" --notes "Official Windows .exe and Android .apk for Breaworlds 2."
+          fi

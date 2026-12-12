@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { findSpliceRecipe, ITEMS } from '../game/items';
 import { gameAudio } from '../game/audio';
 import { isCreatorMod, OverheadBubble, PlayerProfile, RemotePlayerState, WorldData, WrenchTarget } from '../game/types';
@@ -95,6 +95,20 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   const onToastRef = useRef(onToast);
   const onHealthChangeRef = useRef(onHealthChange);
   const heldKeysRef = useRef<Set<string>>(new Set());
+  const touchControlsRef = useRef<{ left: boolean; right: boolean; jump: boolean; punch: boolean }>({
+    left: false,
+    right: false,
+    jump: false,
+    punch: false,
+  });
+  const [showTouchControls, setShowTouchControls] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return (
+      window.matchMedia?.('(pointer: coarse)')?.matches ||
+      'ontouchstart' in window ||
+      navigator.maxTouchPoints > 0
+    );
+  });
 
   useEffect(() => {
     worldRef.current = world;
@@ -128,6 +142,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     pausedRef.current = paused;
     if (paused) {
       heldKeysRef.current.clear();
+      touchControlsRef.current = { left: false, right: false, jump: false, punch: false };
       simRef.current.mouseDownLeft = false;
       simRef.current.mouseDownRight = false;
     }
@@ -363,6 +378,32 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       e.preventDefault();
     };
 
+    const updateTouchPos = (e: TouchEvent) => {
+      const t = e.touches[0] || e.changedTouches[0];
+      if (!t) return;
+      const rect = canvas.getBoundingClientRect();
+      simRef.current.mouseX = t.clientX - rect.left;
+      simRef.current.mouseY = t.clientY - rect.top;
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      setShowTouchControls(true);
+      if (pausedRef.current) return;
+      e.preventDefault();
+      updateTouchPos(e);
+      simRef.current.mouseDownLeft = true;
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (pausedRef.current) return;
+      e.preventDefault();
+      updateTouchPos(e);
+    };
+
+    const onTouchEnd = () => {
+      simRef.current.mouseDownLeft = false;
+    };
+
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onBlur);
@@ -370,6 +411,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     canvas.addEventListener('mousedown', onMouseDown);
     window.addEventListener('mouseup', onMouseUp);
     canvas.addEventListener('contextmenu', onContextMenu);
+    canvas.addEventListener('touchstart', onTouchStart, { passive: false });
+    canvas.addEventListener('touchmove', onTouchMove, { passive: false });
+    canvas.addEventListener('touchend', onTouchEnd);
+    canvas.addEventListener('touchcancel', onTouchEnd);
 
     const isSolidAt = (w: WorldData, tx: number, ty: number): boolean => {
       if (tx < 0 || ty < 0 || tx >= w.width || ty >= w.height) return true;
@@ -849,9 +894,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         if (s.hitstopTimer > 0) {
           s.hitstopTimer = Math.max(0, s.hitstopTimer - dt);
         } else {
-          // Continuous held inputs
-          const moveLeft = heldKeys.has('KeyA') || heldKeys.has('ArrowLeft');
-          const moveRight = heldKeys.has('KeyD') || heldKeys.has('ArrowRight');
+          // Continuous held inputs (keyboard + Android touch pad)
+          const tc = touchControlsRef.current;
+          const moveLeft = heldKeys.has('KeyA') || heldKeys.has('ArrowLeft') || tc.left;
+          const moveRight = heldKeys.has('KeyD') || heldKeys.has('ArrowRight') || tc.right;
           const moveDir = (moveRight ? 1 : 0) - (moveLeft ? 1 : 0);
 
           if (moveDir !== 0) {
@@ -915,7 +961,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           }
 
           const holdingJump =
-            heldKeys.has('Space') || heldKeys.has('KeyW') || heldKeys.has('ArrowUp');
+            heldKeys.has('Space') ||
+            heldKeys.has('KeyW') ||
+            heldKeys.has('ArrowUp') ||
+            touchControlsRef.current.jump;
           const holdingDown = heldKeys.has('KeyS') || heldKeys.has('ArrowDown');
 
           if (isJetpack && holdingJump && !s.onGround && wingItem?.jetpackPower) {
@@ -1058,9 +1107,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           s.punchTimer = Math.max(0, s.punchTimer - dt);
           s.actionCooldown = Math.max(0, s.actionCooldown - dt);
 
-          // Handle mouse/keyboard punch or place
-          if (s.actionCooldown <= 0 && (s.mouseDownLeft || s.mouseDownRight || punchJustPressed)) {
-            if (punchJustPressed) {
+          // Handle mouse/keyboard/touch punch or place
+          const touchPunching = touchControlsRef.current.punch;
+          if (s.actionCooldown <= 0 && (s.mouseDownLeft || s.mouseDownRight || punchJustPressed || touchPunching)) {
+            if (punchJustPressed || touchPunching) {
               const targetX = Math.floor((s.px + s.w / 2 + s.facing * TILE_SIZE) / TILE_SIZE);
               const targetY = Math.floor((s.py + s.h / 2) / TILE_SIZE);
               handleTileAction(targetX, targetY, true);
@@ -1965,12 +2015,87 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       canvas.removeEventListener('mousedown', onMouseDown);
       window.removeEventListener('mouseup', onMouseUp);
       canvas.removeEventListener('contextmenu', onContextMenu);
+      canvas.removeEventListener('touchstart', onTouchStart);
+      canvas.removeEventListener('touchmove', onTouchMove);
+      canvas.removeEventListener('touchend', onTouchEnd);
+      canvas.removeEventListener('touchcancel', onTouchEnd);
     };
   }, []);
 
+  const setTouchKey = (key: 'left' | 'right' | 'jump' | 'punch', down: boolean) => {
+    touchControlsRef.current[key] = down;
+    if (key === 'jump' && down) {
+      simRef.current.jumpBuffer = 0.12;
+    }
+  };
+
   return (
-    <div ref={containerRef} className="relative w-full h-full overflow-hidden select-none">
-      <canvas ref={canvasRef} className="block w-full h-full cursor-crosshair" />
+    <div ref={containerRef} className="relative w-full h-full overflow-hidden select-none touch-none">
+      <canvas ref={canvasRef} className="block w-full h-full cursor-crosshair touch-none" />
+      {showTouchControls && !paused && (
+        <>
+          <div className="fixed bottom-3 left-3 z-30 flex items-center gap-2 pointer-events-auto">
+            <button
+              type="button"
+              aria-label="Move Left"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                setTouchKey('left', true);
+              }}
+              onPointerUp={() => setTouchKey('left', false)}
+              onPointerCancel={() => setTouchKey('left', false)}
+              onPointerLeave={() => setTouchKey('left', false)}
+              className="w-13 h-13 rounded-[4px] bg-[#18181d]/80 active:bg-[#2d3e52] border-2 border-[#485468] text-white text-xl font-bold shadow-lg touch-none flex items-center justify-center"
+            >
+              ◀
+            </button>
+            <button
+              type="button"
+              aria-label="Move Right"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                setTouchKey('right', true);
+              }}
+              onPointerUp={() => setTouchKey('right', false)}
+              onPointerCancel={() => setTouchKey('right', false)}
+              onPointerLeave={() => setTouchKey('right', false)}
+              className="w-13 h-13 rounded-[4px] bg-[#18181d]/80 active:bg-[#2d3e52] border-2 border-[#485468] text-white text-xl font-bold shadow-lg touch-none flex items-center justify-center"
+            >
+              ▶
+            </button>
+          </div>
+          <div className="fixed bottom-3 right-3 z-30 flex items-center gap-2 pointer-events-auto">
+            <button
+              type="button"
+              aria-label="Punch"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                setTouchKey('punch', true);
+              }}
+              onPointerUp={() => setTouchKey('punch', false)}
+              onPointerCancel={() => setTouchKey('punch', false)}
+              onPointerLeave={() => setTouchKey('punch', false)}
+              className="w-13 h-13 rounded-[4px] bg-[#18181d]/80 active:bg-amber-700 border-2 border-[#485468] text-white text-xl font-bold shadow-lg touch-none flex items-center justify-center"
+            >
+              ✊
+            </button>
+            <button
+              type="button"
+              aria-label="Jump"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                setTouchKey('jump', true);
+              }}
+              onPointerUp={() => setTouchKey('jump', false)}
+              onPointerCancel={() => setTouchKey('jump', false)}
+              onPointerLeave={() => setTouchKey('jump', false)}
+              className="w-13 h-13 rounded-[4px] bg-emerald-700/85 active:bg-emerald-500 border-2 border-emerald-950 text-white text-xl font-bold shadow-lg touch-none flex items-center justify-center"
+            >
+              ▲
+            </button>
+          </div>
+        </>
+      )}
     </div>
   );
 };

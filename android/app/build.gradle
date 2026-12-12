@@ -1,0 +1,58 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.bitdawn.breaworlds2'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.bitdawn.breaworlds2"
+        minSdk 23
+        targetSdk 34
+        versionCode 1
+        versionName "1.0.0-beta"
+    }
+
+    signingConfigs {
+        release {
+            def ksFile = file("breaworlds2-release.jks")
+            if (ksFile.exists()) {
+                storeFile ksFile
+                storePassword System.getenv("BW2_KEYSTORE_PASS") ?: "breaworlds2"
+                keyAlias System.getenv("BW2_KEY_ALIAS") ?: "breaworlds2"
+                keyPassword System.getenv("BW2_KEY_PASS") ?: "breaworlds2"
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (file("breaworlds2-release.jks").exists()) {
+                signingConfig signingConfigs.release
+            } else {
+                signingConfig signingConfigs.debug
+            }
+        }
+        debug {
+            applicationIdSuffix ".debug"
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    applicationVariants.all { variant ->
+        variant.outputs.all { output ->
+            outputFileName = "Breaworlds 2.apk"
+        }
+    }
+}
+
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+}

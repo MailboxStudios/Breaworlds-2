@@ -62,7 +62,8 @@ git clone https://github.com/<your-username>/<your-repo>.git
 cd <your-repo>
 ```
 
-- **Windows**: Double-click `install-and-play.bat` — runs `npm install`, builds `Breaworlds 2.exe`, and launches the standalone **Breaworlds 2** game window connected online.
+- **Windows**: Double-click `install-and-play.bat` — launches `Breaworlds 2.exe` in ~2 seconds and installs packages automatically, or download `Breaworlds 2.exe` directly from the title portal.
+- **Android (`.apk`)**: Official Android Studio / Gradle project lives in `android/` (with built-in mobile touch D-pad, Jump, Punch, and tap-to-build controls). Push to GitHub to auto-build and sign `Breaworlds 2.apk` via `.github/workflows/build-apk.yml`, or run `android/build-apk.bat` locally.
 - **macOS / Linux**: Run `chmod +x install-and-play.sh && ./install-and-play.sh`.
 
 ### Manual Terminal Commands
@@ -72,6 +73,7 @@ npm install
 npm run dev       # Starts Express + Vite server
 npm run build     # Builds static dist/ bundle
 npm run build:exe # Builds Breaworlds 2.exe (Windows)
+npm run build:apk # Builds Breaworlds 2.apk (Android SDK/Gradle)
 npm start         # Runs production server
 npm run lint      # TypeScript check
 ```
