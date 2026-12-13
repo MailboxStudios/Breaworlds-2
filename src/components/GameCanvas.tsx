@@ -487,6 +487,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         bgTiles: [...w.bgTiles],
         trees: w.trees.map((t) => ({ ...t })),
         smallLocks: w.smallLocks.map((l) => ({ ...l })),
+        vendingMachines: w.vendingMachines ? { ...w.vendingMachines } : undefined,
+        signs: w.signs ? { ...w.signs } : undefined,
       });
     };
 
@@ -662,7 +664,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         onToastRef.current(
           w.invisibleLock
             ? "Protected by an Invisible Lock! Wait... this world IS locked!"
-            : w.owner && w.owner !== p.username
+            : w.owner && w.owner.toLowerCase() !== p.username.toLowerCase()
             ? `World locked by ${w.owner}. Visit another open world to build!`
             : 'That area is protected by a Lock.',
           'warn',
@@ -923,10 +925,32 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             lockId: activeItem.id,
             radius: newRadius,
           });
+          if (activeItem.id === 'vending_lock') {
+            if (!w.vendingMachines) w.vendingMachines = {};
+            w.vendingMachines[`${tx},${ty}`] = {
+              owner: p.username,
+              itemId: null,
+              stock: 0,
+              currency: 'world_lock',
+              priceLocks: 1,
+              earnedWorldLocks: 0,
+              earnedTitaniumLocks: 0,
+            };
+          }
           gameAudio.playLock();
           const span = newRadius * 2 + 1;
           onToastRef.current(`${activeItem.name} placed! ${span}x${span} area protected.`, 'good');
         } else if (activeItem.id === 'vending_machine') {
+          if (!w.vendingMachines) w.vendingMachines = {};
+          w.vendingMachines[`${tx},${ty}`] = {
+            owner: p.username,
+            itemId: null,
+            stock: 0,
+            currency: 'world_lock',
+            priceLocks: 1,
+            earnedWorldLocks: 0,
+            earnedTitaniumLocks: 0,
+          };
           gameAudio.playLock();
           onToastRef.current('Vending Machine placed! Use Wrench to stock items & set price.', 'good');
         } else {
@@ -1271,7 +1295,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             for (const wd of w.droppedItems) {
               const lastAttempt = claimedDrops.get(wd.id) || 0;
               if (nowEpochDrop - lastAttempt < 1500) continue;
-              const ownGraceOk = wd.droppedBy !== p.username || nowEpochDrop - wd.droppedAt > 1200;
+              const ownGraceOk =
+                wd.droppedBy.toLowerCase() !== p.username.toLowerCase() ||
+                nowEpochDrop - wd.droppedAt > 1200;
               if (!ownGraceOk) continue;
               const dist = Math.hypot(playerMidX - wd.x, playerMidY - wd.y);
               if (dist < 28) {
@@ -1680,7 +1706,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         if (tree.x < startCol - 1 || tree.x > endCol + 1) continue;
         const seedItem = ITEMS[tree.seedId];
         if (!seedItem) continue;
-        const progress = Math.min(1, Math.max(0, (nowEpoch - tree.plantedAt) / tree.growDurationMs));
+        const progress = Math.min(1, Math.max(0, (nowEpoch - tree.plantedAt) / Math.max(1, tree.growDurationMs)));
         const tx = tree.x * TILE_SIZE;
         const ty = tree.y * TILE_SIZE;
         const sway = Math.sin(nowPerf * 0.003 + tree.x) * (progress * 2);
@@ -1974,7 +2000,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           grad.addColorStop(1, `hsl(${(phase + 360) % 360}, 95%, 68%)`);
           ctx.fillStyle = grad;
         } else {
-          ctx.fillStyle = !w.invisibleLock && w.owner === username ? '#fde047' : fallbackColor;
+          ctx.fillStyle = !w.invisibleLock && w.owner?.toLowerCase() === username.toLowerCase() ? '#fde047' : fallbackColor;
         }
         ctx.fillText(label, cx, topY);
       };

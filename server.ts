@@ -489,6 +489,11 @@ async function startServer() {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Max-Age', '86400');
+    res.setHeader('Vary', 'Origin');
+    if (req.path.startsWith('/api')) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    }
     if (req.method === 'OPTIONS') {
       res.status(204).end();
       return;
@@ -1291,6 +1296,20 @@ async function startServer() {
       return;
     }
     const w = store.worlds[clean];
+    const lowerKicker = kicker.toLowerCase();
+    const isWorldManager =
+      isModAccount(authAcc) ||
+      (Boolean(w?.owner) &&
+        (w!.owner!.toLowerCase() === lowerKicker ||
+          (w!.worldAccess || []).some((u) => u.toLowerCase() === lowerKicker)));
+    if (!isWorldManager) {
+      res.status(403).json({
+        error: w?.owner
+          ? `Only ${w.owner}, trusted builders, or Studio Staff can kick players here.`
+          : 'Lock this world with a World Lock before kicking visitors.',
+      });
+      return;
+    }
     if (w?.owner && w.owner.toLowerCase() === targetLower && !isModAccount(authAcc)) {
       res.status(403).json({ error: 'You cannot kick the world owner out of their own world.' });
       return;
@@ -1475,19 +1494,31 @@ async function startServer() {
       res.status(400).json({ error: 'Withdraw current stock before switching to a different item.' });
       return;
     }
+    const nextStock = (cur.itemId === itemId ? cur.stock : 0) + addStock;
+    if (nextStock <= 0) {
+      res.status(400).json({ error: 'Stock at least 1 item to list it in the vending machine.' });
+      return;
+    }
     if (authAcc && addStock > 0) {
       const owned = authAcc.profile.inventory[itemId] || 0;
       if (owned < addStock) {
         res.status(400).json({ error: 'You do not have enough of that item.' });
         return;
       }
-      authAcc.profile.inventory[itemId] = owned - addStock;
+      const nextCount = owned - addStock;
+      authAcc.profile.inventory[itemId] = nextCount;
+      if (nextCount <= 0) {
+        const w = authAcc.profile.wearables;
+        if (w.hat === itemId) w.hat = null;
+        if (w.wings === itemId) w.wings = null;
+        if (w.tool === itemId) w.tool = null;
+      }
     }
 
     existing.vendingMachines[key] = {
       owner: cur.owner,
       itemId,
-      stock: (cur.itemId === itemId ? cur.stock : 0) + addStock,
+      stock: nextStock,
       currency,
       priceLocks,
       earnedWorldLocks: cur.earnedWorldLocks || 0,
@@ -1612,12 +1643,13 @@ async function startServer() {
 
     const authAcc = getAuthAccount(req);
     const hasInvisibleOwner = Boolean(existing.invisibleLock || INVISIBLE_OWNED_WORLDS[clean]);
+    const authLower = authAcc?.username.toLowerCase() || '';
     const canModifyInvisibleWorld =
       !hasInvisibleOwner ||
       (authAcc &&
-        (authAcc.username === existing.owner ||
+        ((existing.owner && existing.owner.toLowerCase() === authLower) ||
           isModAccount(authAcc) ||
-          (existing.worldAccess || []).includes(authAcc.username)));
+          (existing.worldAccess || []).some((u) => u.toLowerCase() === authLower)));
 
     if (!canModifyInvisibleWorld) {
       res.status(403).json({ error: 'Protected by an Invisible Lock!' });
@@ -1629,6 +1661,31 @@ async function startServer() {
       existing.tiles[existing.spawnY * WORLD_WIDTH + existing.spawnX] = 'white_door';
       if (existing.spawnY + 1 < WORLD_HEIGHT) {
         existing.tiles[(existing.spawnY + 1) * WORLD_WIDTH + existing.spawnX] = 'bedrock';
+      }
+      if (body?.vendingMachines && typeof body.vendingMachines === 'object') {
+        if (!existing.vendingMachines) existing.vendingMachines = {};
+        for (const [k, rawVend] of Object.entries(body.vendingMachines as Record<string, unknown>)) {
+          if (existing.vendingMachines[k]) continue;
+          const [kx, ky] = k.split(',').map(Number);
+          if (!Number.isInteger(kx) || !Number.isInteger(ky) || kx < 0 || ky < 0 || kx >= WORLD_WIDTH || ky >= WORLD_HEIGHT) {
+            continue;
+          }
+          const tid = existing.tiles[ky * WORLD_WIDTH + kx];
+          if (tid !== 'vending_machine' && tid !== 'vending_lock') continue;
+          const rawOwner =
+            rawVend && typeof rawVend === 'object' && typeof (rawVend as VendingMachineData).owner === 'string'
+              ? (rawVend as VendingMachineData).owner.trim().slice(0, 24)
+              : '';
+          existing.vendingMachines[k] = {
+            owner: authAcc?.username || rawOwner || existing.owner || 'Player',
+            itemId: null,
+            stock: 0,
+            currency: 'world_lock',
+            priceLocks: 1,
+            earnedWorldLocks: 0,
+            earnedTitaniumLocks: 0,
+          };
+        }
       }
       if (existing.vendingMachines) {
         for (const k of Object.keys(existing.vendingMachines)) {

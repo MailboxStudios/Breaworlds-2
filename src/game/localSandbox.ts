@@ -1,6 +1,7 @@
-import { PlantedTree, WorldData, WorldSummary } from './types';
+import { PlantedTree, PlayerProfile, WorldData, WorldSummary } from './types';
 
 const LOCAL_WORLDS_KEY = 'breaworlds2_local_worlds_v1';
+const LOCAL_ACCOUNTS_KEY = 'breaworlds2_local_accounts_v1';
 const WORLD_WIDTH = 60;
 const WORLD_HEIGHT = 32;
 
@@ -235,3 +236,171 @@ export function listLocalWorlds(): WorldSummary[] {
     updatedAt: w.updatedAt,
   }));
 }
+
+interface StoredLocalAccount {
+  username: string;
+  email: string;
+  password: string;
+  profile: PlayerProfile;
+}
+
+const RESERVED_STUDIO_NAMES = new Set(['mailbox', 'bitdawn']);
+
+function readLocalAccounts(): Record<string, StoredLocalAccount> {
+  try {
+    const raw = localStorage.getItem(LOCAL_ACCOUNTS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        return parsed as Record<string, StoredLocalAccount>;
+      }
+    }
+  } catch {
+    // ignore storage parse failure
+  }
+  return {};
+}
+
+function writeLocalAccounts(accounts: Record<string, StoredLocalAccount>): void {
+  try {
+    localStorage.setItem(LOCAL_ACCOUNTS_KEY, JSON.stringify(accounts));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function createLocalStarterProfile(username: string, email: string): PlayerProfile {
+  return {
+    username,
+    email,
+    gems: 200,
+    inventory: {
+      fist: 1,
+      dirt_block: 24,
+      snow_block: 12,
+      wood_block: 8,
+      dirt_seed: 6,
+      snow_seed: 4,
+      rock_seed: 3,
+      small_lock: 1,
+    },
+    wearables: { hat: null, wings: null, tool: null },
+    discoveredSplices: [],
+    createdAt: new Date().toISOString(),
+  };
+}
+
+function makeRandomToken(): string {
+  const bytes = new Uint8Array(5);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `BW-${hex}`;
+}
+
+export function registerLocalAccount(
+  rawUsername: string,
+  rawEmail: string,
+):
+  | { ok: true; username: string; generatedPassword: string; accessToken: string; player: PlayerProfile; message: string }
+  | { ok: false; error: string } {
+  const username = rawUsername.trim();
+  const email = rawEmail.trim().toLowerCase();
+  if (!/^[A-Za-z0-9_]{3,20}$/.test(username)) {
+    return { ok: false, error: 'Name must be 3-20 characters (letters, numbers, underscore).' };
+  }
+  if (!email || !email.includes('@')) {
+    return { ok: false, error: 'Please enter a valid email address.' };
+  }
+  const key = username.toLowerCase();
+  if (RESERVED_STUDIO_NAMES.has(key)) {
+    return {
+      ok: false,
+      error: 'Studio accounts require the online server to be connected.',
+    };
+  }
+  const accounts = readLocalAccounts();
+  if (accounts[key]) {
+    return { ok: false, error: 'That local account name already exists on this device. Try Login!' };
+  }
+  const password = makeRandomToken();
+  const profile = createLocalStarterProfile(username, email);
+  accounts[key] = { username, email, password, profile };
+  writeLocalAccounts(accounts);
+  return {
+    ok: true,
+    username,
+    generatedPassword: password,
+    accessToken: `local_${key}_${Date.now()}`,
+    player: profile,
+    message: `Local sandbox account "${username}" created! Save your password token: ${password}`,
+  };
+}
+
+export function loginLocalAccount(
+  rawUsername: string,
+  password: string,
+):
+  | { ok: true; username: string; accessToken: string; player: PlayerProfile }
+  | { ok: false; error: string } {
+  const username = rawUsername.trim();
+  if (!username || !password) {
+    return { ok: false, error: 'Enter both your player name and password.' };
+  }
+  const key = username.toLowerCase();
+  if (RESERVED_STUDIO_NAMES.has(key)) {
+    return {
+      ok: false,
+      error: 'Studio accounts require the online server to be connected.',
+    };
+  }
+  const accounts = readLocalAccounts();
+  const acc = accounts[key];
+  if (!acc) {
+    return {
+      ok: false,
+      error: 'Online server is unreachable and no local account exists for that name yet. Use Register first!',
+    };
+  }
+  if (acc.password !== password) {
+    return { ok: false, error: 'Incorrect password for this local account.' };
+  }
+  return {
+    ok: true,
+    username: acc.username,
+    accessToken: `local_${key}_${Date.now()}`,
+    player: acc.profile,
+  };
+}
+
+export function recoverLocalAccount(rawEmail: string): { ok: true; message: string } | { ok: false; error: string } {
+  const email = rawEmail.trim().toLowerCase();
+  if (!email || !email.includes('@')) {
+    return { ok: false, error: 'Please provide a valid registered email address.' };
+  }
+  const accounts = readLocalAccounts();
+  const match = Object.values(accounts).find((a) => a.email === email);
+  if (!match) {
+    return { ok: true, message: 'If a local account matches that email on this device, recovery details were prepared.' };
+  }
+  const newPassword = makeRandomToken();
+  match.password = newPassword;
+  accounts[match.username.toLowerCase()] = match;
+  writeLocalAccounts(accounts);
+  return {
+    ok: true,
+    message: `Local password reset for ${match.username}! New password token: ${newPassword}`,
+  };
+}
+
+export function syncLocalAccountProfile(profile: PlayerProfile): void {
+  const key = profile.username.toLowerCase();
+  const accounts = readLocalAccounts();
+  if (!accounts[key]) return;
+  accounts[key].profile = profile;
+  writeLocalAccounts(accounts);
+}
+

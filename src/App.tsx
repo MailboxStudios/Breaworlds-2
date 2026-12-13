@@ -14,8 +14,13 @@ import { ChatOverlay } from './components/ChatOverlay';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { ITEMS, SHOP_PRODUCTS, SPLICING_RECIPES } from './game/items';
 import { gameAudio } from './game/audio';
-import { apiUrl } from './game/api';
-import { getOrCreateLocalWorld, listLocalWorlds, saveLocalWorld } from './game/localSandbox';
+import { apiUrl, probeServerHealth } from './game/api';
+import {
+  getOrCreateLocalWorld,
+  listLocalWorlds,
+  saveLocalWorld,
+  syncLocalAccountProfile,
+} from './game/localSandbox';
 import {
   ChatMessage,
   GamePhase,
@@ -130,33 +135,35 @@ export default function App() {
   }, []);
 
   const verifyOnline = useCallback(async () => {
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      setIsOnline(false);
-      return false;
-    }
-    const ctrl = new AbortController();
-    const timer = window.setTimeout(() => ctrl.abort(), 4500);
-    try {
-      const res = await fetch(apiUrl('/api/health'), { cache: 'no-store', signal: ctrl.signal });
-      if (!res.ok) throw new Error('Offline');
+    const status = await probeServerHealth(4500);
+    const ok = status === 'online';
+    if (ok) {
       missedHeartbeatsRef.current = 0;
-      setIsOnline(true);
-      return true;
-    } catch {
-      setIsOnline(false);
-      return false;
-    } finally {
-      window.clearTimeout(timer);
     }
+    setIsOnline(ok);
+    return ok;
   }, []);
 
   useEffect(() => {
-    if (!authToken) return;
+    if (!authToken || authToken.startsWith('local_')) return;
     fetch(apiUrl('/api/player'), {
-      headers: { Authorization: `Bearer ${authToken}` },
+      headers: { Authorization: `Bearer ${authToken}`, Accept: 'application/json' },
       cache: 'no-store',
     })
-      .then((res) => (res.ok ? res.json() : null))
+      .then(async (res) => {
+        if (res.status === 401) {
+          setAuthToken(null);
+          try {
+            localStorage.removeItem(AUTH_STORAGE_KEY);
+          } catch {
+            // ignore
+          }
+          return null;
+        }
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (!res.ok || !ct.includes('application/json')) return null;
+        return res.json();
+      })
       .then((data) => {
         if (data?.player) {
           setPlayer(data.player);
@@ -180,8 +187,10 @@ export default function App() {
     if (ok) {
       setOfflineSandbox(false);
       showToast('Reconnected to Breaworlds 2!', 'good');
-    } else {
+    } else if (typeof navigator !== 'undefined' && !navigator.onLine) {
       showToast('Oops... Please Connect Back to Your Internet to play online.', 'warn');
+    } else {
+      showToast('Online server is still unreachable. You can continue in Offline Sandbox!', 'warn');
     }
   }, [showToast, verifyOnline]);
 
@@ -196,28 +205,18 @@ export default function App() {
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
 
-    const heartbeat = window.setInterval(() => {
-      if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        setIsOnline(false);
-        return;
+    const heartbeat = window.setInterval(async () => {
+      if (offlineSandbox) return;
+      const status = await probeServerHealth(4500);
+      if (status === 'online') {
+        missedHeartbeatsRef.current = 0;
+        setIsOnline(true);
+      } else {
+        missedHeartbeatsRef.current += 1;
+        if (missedHeartbeatsRef.current >= 2 || status === 'offline') {
+          setIsOnline(false);
+        }
       }
-      const ctrl = new AbortController();
-      const timer = window.setTimeout(() => ctrl.abort(), 4500);
-      fetch(apiUrl('/api/health'), { cache: 'no-store', signal: ctrl.signal })
-        .then((r) => {
-          if (r.ok) {
-            missedHeartbeatsRef.current = 0;
-            setIsOnline(true);
-          } else {
-            missedHeartbeatsRef.current += 1;
-            if (missedHeartbeatsRef.current >= 2) setIsOnline(false);
-          }
-        })
-        .catch(() => {
-          missedHeartbeatsRef.current += 1;
-          if (missedHeartbeatsRef.current >= 2) setIsOnline(false);
-        })
-        .finally(() => window.clearTimeout(timer));
     }, 10000);
 
     return () => {
@@ -225,7 +224,7 @@ export default function App() {
       window.removeEventListener('offline', onOffline);
       window.clearInterval(heartbeat);
     };
-  }, [verifyOnline]);
+  }, [offlineSandbox, verifyOnline]);
 
   const flushWorldSave = useCallback(async () => {
     const pending = pendingWorldSaveRef.current;
@@ -255,11 +254,26 @@ export default function App() {
           worldLockId: pending.worldLockId,
           worldAccess: pending.worldAccess,
           smallLocks: pending.smallLocks,
+          vendingMachines: pending.vendingMachines,
+          signs: pending.signs,
           theme: pending.theme,
         }),
       });
       if (res.status === 403) {
         showToast('Protected by an Invisible Lock!', 'warn');
+        try {
+          const resetRes = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(pending.name)}`), {
+            cache: 'no-store',
+            headers: { Accept: 'application/json' },
+          });
+          const resetData = await resetRes.json().catch(() => null);
+          if (resetRes.ok && resetData?.world) {
+            setWorld(resetData.world);
+            saveLocalWorld(resetData.world);
+          }
+        } catch {
+          // ignore
+        }
       }
     } catch {
       saveLocalWorld(pending);
@@ -268,7 +282,7 @@ export default function App() {
 
   const flushProfileSync = useCallback(async () => {
     const pending = pendingProfileSyncRef.current;
-    if (!pending || !authToken || offlineSandbox) {
+    if (!pending || !authToken || authToken.startsWith('local_') || offlineSandbox) {
       pendingProfileSyncRef.current = null;
       return;
     }
@@ -317,15 +331,17 @@ export default function App() {
   }, [offlineSandbox]);
 
   const enterWorld = useCallback(
-    async (worldName: string) => {
+    async (worldName: string, forceLocal = false) => {
       await flushWorldSave();
       const onlineCheck = typeof navigator === 'undefined' || navigator.onLine;
-      if (onlineCheck && !offlineSandbox) {
+      if (onlineCheck && !offlineSandbox && !forceLocal) {
         try {
           const res = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(worldName)}`), {
             cache: 'no-store',
+            headers: { Accept: 'application/json' },
           });
-          if (!res.ok) throw new Error('Could not load world');
+          const ct = (res.headers.get('content-type') || '').toLowerCase();
+          if (!res.ok || !ct.includes('application/json')) throw new Error('Could not load world');
           const data = await res.json();
           missedHeartbeatsRef.current = 0;
           setIsOnline(true);
@@ -371,8 +387,9 @@ export default function App() {
           // ignore
         }
       }
-      setOfflineSandbox(false);
-      enterWorld(startWorld);
+      const isLocalAccount = Boolean(token && token.startsWith('local_'));
+      setOfflineSandbox(isLocalAccount);
+      enterWorld(startWorld, isLocalAccount);
     },
     [enterWorld],
   );
@@ -391,7 +408,9 @@ export default function App() {
           // ignore
         }
 
-        if (authToken && !offlineSandbox && !skipServerSync) {
+        if (authToken?.startsWith('local_')) {
+          syncLocalAccountProfile(next);
+        } else if (authToken && !offlineSandbox && !skipServerSync) {
           pendingProfileSyncRef.current = next;
           if (profileSyncTimerRef.current) window.clearTimeout(profileSyncTimerRef.current);
           profileSyncTimerRef.current = window.setTimeout(() => {
@@ -610,7 +629,7 @@ export default function App() {
     return () => {
       es.close();
     };
-  }, [enterWorld, phase, world?.name, isOnline, player.username, showToast]);
+  }, [enterWorld, isOnline, offlineSandbox, phase, player.username, showToast, world?.name]);
 
   const handlePositionBroadcast = useCallback(
     (x: number, y: number, facing: 1 | -1) => {
@@ -645,7 +664,7 @@ export default function App() {
         pendingWorldSaveRef.current = null;
         if (!toSave) return;
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (authToken) headers.Authorization = `Bearer ${authToken}`;
+        if (authToken && !authToken.startsWith('local_')) headers.Authorization = `Bearer ${authToken}`;
         fetch(apiUrl(`/api/worlds/${encodeURIComponent(toSave.name)}`), {
           method: 'PUT',
           headers,
@@ -659,22 +678,37 @@ export default function App() {
             worldLockId: toSave.worldLockId,
             worldAccess: toSave.worldAccess,
             smallLocks: toSave.smallLocks,
+            vendingMachines: toSave.vendingMachines,
+            signs: toSave.signs,
             theme: toSave.theme,
           }),
         })
-          .then((res) => {
+          .then(async (res) => {
             if (res.status === 403) {
               showToast('Protected by an Invisible Lock!', 'warn');
+              try {
+                const resetRes = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(toSave.name)}`), {
+                  cache: 'no-store',
+                  headers: { Accept: 'application/json' },
+                });
+                const resetData = await resetRes.json().catch(() => null);
+                if (resetRes.ok && resetData?.world) {
+                  setWorld(resetData.world);
+                  saveLocalWorld(resetData.world);
+                }
+              } catch {
+                // ignore
+              }
             } else if (!res.ok) {
-              setIsOnline(false);
+              void verifyOnline();
             }
           })
           .catch(() => {
-            setIsOnline(false);
+            void verifyOnline();
           });
       }, 280);
     },
-    [authToken, offlineSandbox, showToast],
+    [authToken, offlineSandbox, showToast, verifyOnline],
   );
 
   const handleHealthChange = useCallback(
@@ -731,13 +765,19 @@ export default function App() {
 
   const handleToggleWearable = useCallback(
     (slot: 'hat' | 'wings' | 'tool', itemId: string) => {
-      handleUpdateProfile((prev) => ({
-        ...prev,
-        wearables: {
-          ...prev.wearables,
-          [slot]: prev.wearables[slot] === itemId ? null : itemId,
-        },
-      }));
+      handleUpdateProfile((prev) => {
+        const isEquipped = prev.wearables[slot] === itemId;
+        if (!isEquipped && (prev.inventory[itemId] || 0) <= 0) {
+          return prev;
+        }
+        return {
+          ...prev,
+          wearables: {
+            ...prev.wearables,
+            [slot]: isEquipped ? null : itemId,
+          },
+        };
+      });
       gameAudio.playPlace();
     },
     [handleUpdateProfile],
@@ -757,34 +797,71 @@ export default function App() {
       }
 
       const itemName = ITEMS[itemId]?.name || itemId;
+      const wearableSlot = ITEMS[itemId]?.wearableSlot;
 
-      if (mode === 'trash') {
-        handleUpdateProfile((prev) => ({
+      const deductWithUnequip = (prev: PlayerProfile): PlayerProfile => {
+        const nextCount = Math.max(0, (prev.inventory[itemId] || 0) - qty);
+        const nextWearables = { ...prev.wearables };
+        if (nextCount <= 0 && wearableSlot && nextWearables[wearableSlot] === itemId) {
+          nextWearables[wearableSlot] = null;
+        }
+        return {
           ...prev,
           inventory: {
             ...prev.inventory,
-            [itemId]: Math.max(0, (prev.inventory[itemId] || 0) - qty),
+            [itemId]: nextCount,
           },
-        }));
+          wearables: nextWearables,
+        };
+      };
+
+      if (mode === 'trash') {
+        handleUpdateProfile(deductWithUnequip);
         gameAudio.playBreak();
         showToast(`Trashed ${qty}x ${itemName}.`, 'info');
         appendSystemChat(`Trashed ${qty}x ${itemName}.`);
         return;
       }
 
+      const pos = playerPosRef.current;
+      const aheadX = pos.x + 12 + pos.facing * 44;
+      const aheadY = pos.y + 18;
+      const aheadTx = Math.floor(aheadX / 36);
+      const aheadTy = Math.floor(aheadY / 36);
+      const aheadTileId =
+        aheadTx >= 0 && aheadTy >= 0 && aheadTx < world.width && aheadTy < world.height
+          ? world.tiles[aheadTy * world.width + aheadTx]
+          : 'bedrock';
+      const aheadBlocked = Boolean(aheadTileId && aheadTileId !== 'air' && ITEMS[aheadTileId]?.solid);
+      const dropX = Math.max(16, Math.min(world.width * 36 - 16, aheadBlocked ? pos.x + 12 : aheadX));
+      const dropY = Math.max(16, Math.min(world.height * 36 - 16, aheadBlocked ? pos.y + 18 : aheadY));
+
+      if (offlineSandbox) {
+        const localDrop = {
+          id: `drop_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          itemId,
+          count: qty,
+          x: dropX,
+          y: dropY,
+          droppedBy: player.username,
+          droppedAt: Date.now(),
+        };
+        setWorld((prev) => {
+          if (!prev) return prev;
+          const nextWorld: WorldData = {
+            ...prev,
+            droppedItems: [...(prev.droppedItems || []), localDrop].slice(-60),
+          };
+          saveLocalWorld(nextWorld);
+          return nextWorld;
+        });
+        handleUpdateProfile(deductWithUnequip);
+        gameAudio.playPlace();
+        showToast(`Dropped ${qty}x ${itemName}.`, 'good');
+        return;
+      }
+
       try {
-        const pos = playerPosRef.current;
-        const aheadX = pos.x + 12 + pos.facing * 44;
-        const aheadY = pos.y + 18;
-        const aheadTx = Math.floor(aheadX / 36);
-        const aheadTy = Math.floor(aheadY / 36);
-        const aheadTileId =
-          aheadTx >= 0 && aheadTy >= 0 && aheadTx < world.width && aheadTy < world.height
-            ? world.tiles[aheadTy * world.width + aheadTx]
-            : 'bedrock';
-        const aheadBlocked = Boolean(aheadTileId && aheadTileId !== 'air' && ITEMS[aheadTileId]?.solid);
-        const dropX = aheadBlocked ? pos.x + 12 : aheadX;
-        const dropY = aheadBlocked ? pos.y + 18 : aheadY;
         const res = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(world.name)}/drop`), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -799,13 +876,7 @@ export default function App() {
         });
         if (!res.ok) throw new Error('Drop failed');
         const data = await res.json();
-        handleUpdateProfile((prev) => ({
-          ...prev,
-          inventory: {
-            ...prev.inventory,
-            [itemId]: Math.max(0, (prev.inventory[itemId] || 0) - qty),
-          },
-        }));
+        handleUpdateProfile(deductWithUnequip);
         if (Array.isArray(data.droppedItems)) {
           setWorld((prev) => (prev ? { ...prev, droppedItems: data.droppedItems } : prev));
         }
@@ -815,12 +886,34 @@ export default function App() {
         showToast('Could not drop item right now.', 'warn');
       }
     },
-    [appendSystemChat, handleUpdateProfile, player.inventory, player.username, showToast, world],
+    [appendSystemChat, handleUpdateProfile, offlineSandbox, player.inventory, player.username, showToast, world],
   );
 
   const handlePickupWorldDrop = useCallback(
     async (dropId: string) => {
-      if (!world?.name || offlineSandbox) return;
+      if (!world?.name) return;
+      if (offlineSandbox) {
+        const idx = (world.droppedItems || []).findIndex((d) => d.id === dropId);
+        if (idx < 0) return;
+        const picked = world.droppedItems![idx];
+        const nextDrops = world.droppedItems!.filter((d) => d.id !== dropId);
+        setWorld((prev) => {
+          if (!prev) return prev;
+          const nextWorld: WorldData = { ...prev, droppedItems: nextDrops };
+          saveLocalWorld(nextWorld);
+          return nextWorld;
+        });
+        handleUpdateProfile((prev) => ({
+          ...prev,
+          inventory: {
+            ...prev.inventory,
+            [picked.itemId]: (prev.inventory[picked.itemId] || 0) + picked.count,
+          },
+        }));
+        gameAudio.playPlace();
+        showToast(`Picked up ${picked.count}x ${ITEMS[picked.itemId]?.name || picked.itemId}!`, 'good');
+        return;
+      }
       try {
         const res = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(world.name)}/pickup`), {
           method: 'POST',
@@ -851,7 +944,7 @@ export default function App() {
         // ignore transient errors
       }
     },
-    [handleUpdateProfile, offlineSandbox, showToast, world?.name],
+    [handleUpdateProfile, offlineSandbox, showToast, world],
   );
 
   const handleUpdateWorldSettings = useCallback(
@@ -879,6 +972,122 @@ export default function App() {
       },
     ) => {
       if (!world) return;
+      if (offlineSandbox) {
+        const key = `${tx},${ty}`;
+        const cur = world.vendingMachines?.[key] || {
+          owner: world.smallLocks.find((l) => l.x === tx && l.y === ty)?.owner || world.owner || player.username,
+          itemId: null,
+          stock: 0,
+          currency: 'world_lock' as VendingCurrency,
+          priceLocks: 1,
+          earnedWorldLocks: 0,
+          earnedTitaniumLocks: 0,
+        };
+        if (payload.action === 'collect') {
+          const earnedWL = Math.max(0, Math.floor(cur.earnedWorldLocks || 0));
+          const earnedTL = Math.max(0, Math.floor(cur.earnedTitaniumLocks || 0));
+          if (earnedWL <= 0 && earnedTL <= 0) {
+            showToast('No earned World Locks or Titanium Locks to collect.', 'warn');
+            return;
+          }
+          handleUpdateWorldSettings((prev) => ({
+            ...prev,
+            vendingMachines: {
+              ...(prev.vendingMachines || {}),
+              [key]: { ...cur, earnedWorldLocks: 0, earnedTitaniumLocks: 0 },
+            },
+          }));
+          handleUpdateProfile((prev) => ({
+            ...prev,
+            inventory: {
+              ...prev.inventory,
+              ...(earnedWL > 0 ? { world_lock: (prev.inventory.world_lock || 0) + earnedWL } : {}),
+              ...(earnedTL > 0 ? { titanium_lock: (prev.inventory.titanium_lock || 0) + earnedTL } : {}),
+            },
+          }));
+          gameAudio.playPlace();
+          showToast('Collected earned locks!', 'good');
+          return;
+        }
+        if (payload.action === 'withdraw') {
+          const earnedWL = Math.max(0, Math.floor(cur.earnedWorldLocks || 0));
+          const earnedTL = Math.max(0, Math.floor(cur.earnedTitaniumLocks || 0));
+          const returnedItemId = cur.itemId;
+          const returnedCount = Math.max(0, Math.floor(cur.stock || 0));
+          if ((!returnedItemId || returnedCount <= 0) && earnedWL <= 0 && earnedTL <= 0) {
+            showToast('Nothing in stock or earned locks to withdraw.', 'warn');
+            return;
+          }
+          handleUpdateWorldSettings((prev) => ({
+            ...prev,
+            vendingMachines: {
+              ...(prev.vendingMachines || {}),
+              [key]: { ...cur, itemId: null, stock: 0, earnedWorldLocks: 0, earnedTitaniumLocks: 0 },
+            },
+          }));
+          handleUpdateProfile((prev) => ({
+            ...prev,
+            inventory: {
+              ...prev.inventory,
+              ...(returnedItemId && returnedCount > 0
+                ? { [returnedItemId]: (prev.inventory[returnedItemId] || 0) + returnedCount }
+                : {}),
+              ...(earnedWL > 0 ? { world_lock: (prev.inventory.world_lock || 0) + earnedWL } : {}),
+              ...(earnedTL > 0 ? { titanium_lock: (prev.inventory.titanium_lock || 0) + earnedTL } : {}),
+            },
+          }));
+          gameAudio.playPlace();
+          showToast('Withdrew vending stock & locks!', 'good');
+          return;
+        }
+        const itemId = payload.itemId || cur.itemId;
+        const addQty = Math.max(0, Math.floor(payload.addStock || 0));
+        if (!itemId || itemId === 'fist' || itemId === 'wrench') {
+          showToast('Select a valid item to sell.', 'warn');
+          return;
+        }
+        const nextStock = (cur.itemId === itemId ? cur.stock : 0) + addQty;
+        if (nextStock <= 0) {
+          showToast('Stock at least 1 item to list it in the vending machine.', 'warn');
+          return;
+        }
+        if (addQty > (player.inventory[itemId] || 0)) {
+          showToast('You do not have enough of that item.', 'warn');
+          return;
+        }
+        const wearableSlot = ITEMS[itemId]?.wearableSlot;
+        handleUpdateWorldSettings((prev) => ({
+          ...prev,
+          vendingMachines: {
+            ...(prev.vendingMachines || {}),
+            [key]: {
+              ...cur,
+              itemId,
+              stock: nextStock,
+              currency: payload.currency === 'titanium_lock' ? 'titanium_lock' : 'world_lock',
+              priceLocks: Math.max(1, Math.min(999, Math.floor(payload.priceLocks ?? cur.priceLocks ?? 1))),
+            },
+          },
+        }));
+        if (addQty > 0) {
+          handleUpdateProfile((prev) => {
+            const nextCount = Math.max(0, (prev.inventory[itemId] || 0) - addQty);
+            const nextWearables = { ...prev.wearables };
+            if (nextCount <= 0 && wearableSlot && nextWearables[wearableSlot] === itemId) {
+              nextWearables[wearableSlot] = null;
+            }
+            return {
+              ...prev,
+              inventory: { ...prev.inventory, [itemId]: nextCount },
+              wearables: nextWearables,
+            };
+          });
+        }
+        gameAudio.playPlace();
+        showToast('Updated vending stock!', 'good');
+        return;
+      }
+
       await flushWorldSave();
       await flushProfileSync();
       try {
@@ -919,13 +1128,22 @@ export default function App() {
         } else if (payload.action === 'stock' && payload.itemId && (payload.addStock || 0) > 0) {
           const itemId = payload.itemId;
           const addQty = payload.addStock || 0;
-          handleUpdateProfile((prev) => ({
-            ...prev,
-            inventory: {
-              ...prev.inventory,
-              [itemId]: Math.max(0, (prev.inventory[itemId] || 0) - addQty),
-            },
-          }));
+          const wearableSlot = ITEMS[itemId]?.wearableSlot;
+          handleUpdateProfile((prev) => {
+            const nextCount = Math.max(0, (prev.inventory[itemId] || 0) - addQty);
+            const nextWearables = { ...prev.wearables };
+            if (nextCount <= 0 && wearableSlot && nextWearables[wearableSlot] === itemId) {
+              nextWearables[wearableSlot] = null;
+            }
+            return {
+              ...prev,
+              inventory: {
+                ...prev.inventory,
+                [itemId]: nextCount,
+              },
+              wearables: nextWearables,
+            };
+          });
         }
         gameAudio.playPlace();
         showToast(
@@ -940,13 +1158,14 @@ export default function App() {
         showToast('Could not reach vending server.', 'warn');
       }
     },
-    [authToken, flushProfileSync, flushWorldSave, handleUpdateProfile, player.username, showToast, world],
+    [authToken, flushProfileSync, flushWorldSave, handleUpdateProfile, handleUpdateWorldSettings, offlineSandbox, player.inventory, player.username, showToast, world],
   );
 
   const handleBuyVending = useCallback(
     async (tx: number, ty: number, qty: number) => {
       if (!world) return;
-      const vend = world.vendingMachines?.[`${tx},${ty}`];
+      const key = `${tx},${ty}`;
+      const vend = world.vendingMachines?.[key];
       if (!vend || !vend.itemId || vend.stock < qty) {
         showToast('Not enough stock in this vending machine.', 'warn');
         return;
@@ -955,9 +1174,44 @@ export default function App() {
       const lockLabel = currency === 'titanium_lock' ? 'Titanium Lock' : 'World Lock';
       const unitPrice = Math.max(1, Math.floor(vend.priceLocks ?? 1));
       const totalCost = unitPrice * qty;
+      const isSelfBuy = vend.owner.toLowerCase() === player.username.toLowerCase();
       const ownedLocks = player.inventory[currency] || 0;
-      if (ownedLocks < totalCost) {
+      if (!isSelfBuy && ownedLocks < totalCost) {
         showToast(`Need ${totalCost} ${lockLabel}${totalCost === 1 ? '' : 's'}!`, 'warn');
+        return;
+      }
+      if (offlineSandbox) {
+        const boughtItemId = vend.itemId;
+        handleUpdateWorldSettings((prev) => ({
+          ...prev,
+          vendingMachines: {
+            ...(prev.vendingMachines || {}),
+            [key]: {
+              ...vend,
+              stock: vend.stock - qty,
+              earnedWorldLocks:
+                !isSelfBuy && currency === 'world_lock'
+                  ? (vend.earnedWorldLocks || 0) + totalCost
+                  : vend.earnedWorldLocks || 0,
+              earnedTitaniumLocks:
+                !isSelfBuy && currency === 'titanium_lock'
+                  ? (vend.earnedTitaniumLocks || 0) + totalCost
+                  : vend.earnedTitaniumLocks || 0,
+            },
+          },
+        }));
+        handleUpdateProfile((prev) => ({
+          ...prev,
+          inventory: {
+            ...prev.inventory,
+            [currency]: isSelfBuy
+              ? prev.inventory[currency] || 0
+              : Math.max(0, (prev.inventory[currency] || 0) - totalCost),
+            [boughtItemId]: (prev.inventory[boughtItemId] || 0) + qty,
+          },
+        }));
+        gameAudio.playGem();
+        showToast(`Bought ${qty}x ${ITEMS[boughtItemId]?.name || boughtItemId}!`, 'good');
         return;
       }
       await flushWorldSave();
@@ -984,7 +1238,6 @@ export default function App() {
         if (data.player) {
           handleUpdateProfile(() => data.player, true);
         } else {
-          const isSelfBuy = vend.owner.toLowerCase() === player.username.toLowerCase();
           handleUpdateProfile((prev) => ({
             ...prev,
             inventory: {
@@ -1002,7 +1255,7 @@ export default function App() {
         showToast('Could not complete vending purchase.', 'warn');
       }
     },
-    [authToken, flushProfileSync, flushWorldSave, handleUpdateProfile, player.inventory, player.username, showToast, world],
+    [authToken, flushProfileSync, flushWorldSave, handleUpdateProfile, handleUpdateWorldSettings, offlineSandbox, player.inventory, player.username, showToast, world],
   );
 
   const handleSaveSign = useCallback(
@@ -1599,7 +1852,7 @@ export default function App() {
                 </span>
                 <span className="text-xs font-sans text-slate-300">
                   {world.invisibleLock
-                    ? world.owner === player.username || isCreatorMod(player.username)
+                    ? world.owner?.toLowerCase() === player.username.toLowerCase() || isCreatorMod(player.username)
                       ? `Open World (Invisible Lock: ${world.owner})`
                       : 'Open World'
                     : world.owner
@@ -1931,7 +2184,9 @@ export default function App() {
           <div className="game-panel w-full max-w-md p-6 text-center space-y-4">
             <h2 className="text-2xl sm:text-3xl font-bold text-rose-400">Connection Lost</h2>
             <p className="text-base font-semibold text-[#fecaca]">
-              Oops... Please Connect Back to Your Internet to play online, or switch to Offline Sandbox!
+              {typeof navigator !== 'undefined' && !navigator.onLine
+                ? 'Oops... Please Connect Back to Your Internet to play online, or switch to Offline Sandbox!'
+                : 'Your internet is on, but the live multiplayer server could not be reached. Retry or continue in Offline Sandbox!'}
             </p>
             <div className="flex flex-col gap-2.5">
               <button

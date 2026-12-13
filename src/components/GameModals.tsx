@@ -511,16 +511,21 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
               </button>
               {!isFounder && (
                 <div className="flex flex-wrap gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      onQuickCommand(`/kick ${target.username}`);
-                    }}
-                    className="game-btn flex-1 h-9 px-3 rounded-[3px] text-xs font-bold cursor-pointer"
-                  >
-                    Kick
-                  </button>
+                  {(isViewerMod ||
+                    (world.owner &&
+                      (world.owner.toLowerCase() === currentUsername.toLowerCase() ||
+                        (world.worldAccess || []).some((n) => n.toLowerCase() === currentUsername.toLowerCase())))) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onQuickCommand(`/kick ${target.username}`);
+                      }}
+                      className="game-btn flex-1 h-9 px-3 rounded-[3px] text-xs font-bold cursor-pointer"
+                    >
+                      Kick
+                    </button>
+                  )}
                   {isViewerMod && (
                     <>
                       <button
@@ -645,26 +650,31 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
             </div>
           </div>
 
-          {stockItem && (vend?.stock || 0) > 0 && (
-            <div className="flex items-center gap-2">
-              <input
-                type="number"
-                min={1}
-                max={Math.min(99, vend!.stock)}
-                value={buyQty}
-                onChange={(e) => setBuyQty(Math.max(1, Math.min(vend!.stock, Number(e.target.value) || 1)))}
-                className="game-input w-20 h-10 px-2.5 text-sm font-mono font-bold rounded-[3px]"
-              />
-              <button
-                type="button"
-                disabled={buyerCurrencyOwned < totalBuyCost}
-                onClick={() => onBuyVending(target.tx, target.ty, buyQty)}
-                className="flex-1 h-10 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 border-2 border-emerald-900 font-bold text-white text-sm cursor-pointer disabled:opacity-50"
-              >
-                Buy {buyQty} · {totalBuyCost} {currencyShort}
-              </button>
-            </div>
-          )}
+          {stockItem && (vend?.stock || 0) > 0 && (() => {
+            const safeBuyQty = Math.max(1, Math.min(vend!.stock, Math.floor(buyQty || 1)));
+            const safeTotalCost = unitPrice * safeBuyQty;
+            const isSelfBuy = owner.toLowerCase() === currentUsername.toLowerCase();
+            return (
+              <div className="flex items-center gap-2">
+                <input
+                  type="number"
+                  min={1}
+                  max={Math.min(99, vend!.stock)}
+                  value={safeBuyQty}
+                  onChange={(e) => setBuyQty(Math.max(1, Math.min(vend!.stock, Number(e.target.value) || 1)))}
+                  className="game-input w-20 h-10 px-2.5 text-sm font-mono font-bold rounded-[3px]"
+                />
+                <button
+                  type="button"
+                  disabled={!isSelfBuy && buyerCurrencyOwned < safeTotalCost}
+                  onClick={() => onBuyVending(target.tx, target.ty, safeBuyQty)}
+                  className="flex-1 h-10 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 border-2 border-emerald-900 font-bold text-white text-sm cursor-pointer disabled:opacity-50"
+                >
+                  Buy {safeBuyQty} · {isSelfBuy ? 'Free (Owner)' : `${safeTotalCost} ${currencyShort}`}
+                </button>
+              </div>
+            );
+          })()}
 
           {isOwner && (
             <div className="pt-3 border-t border-[#282a34] space-y-2.5">

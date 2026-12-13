@@ -1,9 +1,19 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { BreaworldsLogo } from './BreaworldsLogo';
 import { PWAInstallButton } from './PWAInstallButton';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import { gameAudio } from '../game/audio';
-import { apiUrl } from '../game/api';
+import {
+  apiUrl,
+  isLikelyNetworkOrProxyError,
+  probeServerHealth,
+  ServerProbeStatus,
+} from '../game/api';
+import {
+  loginLocalAccount,
+  recoverLocalAccount,
+  registerLocalAccount,
+} from '../game/localSandbox';
 import { PlayerProfile } from '../game/types';
 
 type PortalTab = 'login' | 'register' | 'recover' | 'community';
@@ -48,7 +58,7 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<PortalTab>(existingPlayer ? 'login' : 'register');
   const [bannerStatus, setBannerStatus] = useState('Welcome to the Breaworlds 2 account portal.');
-  const [connStatus, setConnStatus] = useState<'checking' | 'online' | 'offline' | 'authenticated'>(
+  const [connStatus, setConnStatus] = useState<'checking' | ServerProbeStatus | 'authenticated'>(
     existingPlayer ? 'authenticated' : 'checking',
   );
   const [soundEnabled, setSoundEnabled] = useState(gameAudio.isEnabled());
@@ -67,47 +77,72 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
   // Authenticated state inside portal
   const [authPlayer, setAuthPlayer] = useState<PlayerProfile | null>(existingPlayer);
   const [authToken, setAuthToken] = useState<string | null>(existingToken);
+  const authPlayerRef = useRef<PlayerProfile | null>(existingPlayer);
+  authPlayerRef.current = authPlayer;
   const [generatedToken, setGeneratedToken] = useState<string | null>(null);
   const [backdropFailed, setBackdropFailed] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const { isInstallable, isIOS, install } = usePWAInstall();
 
+  useEffect(() => {
+    setAuthPlayer(existingPlayer);
+    setAuthToken(existingToken);
+    if (!existingPlayer && !existingToken) {
+      setConnStatus((prev) => (prev === 'authenticated' ? 'checking' : prev));
+    }
+  }, [existingPlayer, existingToken]);
+
+  const applyProbeStatus = React.useCallback((status: ServerProbeStatus) => {
+    if (status === 'online') {
+      setConnStatus(authPlayerRef.current ? 'authenticated' : 'online');
+      setBannerStatus((prev) =>
+        prev.includes('Connect Back') || prev.includes('unreachable') || prev.includes('Session verification')
+          ? 'Welcome to the Breaworlds 2 account portal.'
+          : prev,
+      );
+      return true;
+    }
+    setConnStatus(status);
+    if (status === 'offline') {
+      setBannerStatus('Oops... Please Connect Back to Your Internet to play very well.');
+    } else if (status === 'session_check') {
+      setBannerStatus('Session verification needed — click Refresh Session to connect online.');
+    } else {
+      setBannerStatus('Online server unreachable — local account & sandbox mode ready.');
+    }
+    return false;
+  }, []);
+
   const checkConnection = React.useCallback(async () => {
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      setConnStatus('offline');
-      setBannerStatus('Oops... Please Connect Back to Your Internet to play very well.');
-      return false;
+    let status = await probeServerHealth(4500);
+    if (status === 'server_unreachable' || status === 'session_check') {
+      await new Promise((r) => setTimeout(r, 350));
+      status = await probeServerHealth(4500);
     }
-    try {
-      const res = await fetch(apiUrl('/api/health'), { cache: 'no-store' });
-      if (!res.ok) throw new Error('Offline');
-      const data = await res.json();
-      if (data.status === 'online') {
-        setConnStatus(authPlayer ? 'authenticated' : 'online');
-        setBannerStatus((prev) =>
-          prev === 'Oops... Please Connect Back to Your Internet to play very well.'
-            ? 'Welcome to the Breaworlds 2 account portal.'
-            : prev,
-        );
-        return true;
-      }
-      throw new Error('Offline');
-    } catch {
-      setConnStatus('offline');
-      setBannerStatus('Oops... Please Connect Back to Your Internet to play very well.');
-      return false;
-    }
-  }, [authPlayer]);
+    return applyProbeStatus(status);
+  }, [applyProbeStatus]);
 
   const handleRetryConnection = async () => {
     setRetrying(true);
-    const [ok] = await Promise.all([
-      checkConnection(),
+    const [status] = await Promise.all([
+      probeServerHealth(4500),
       new Promise((r) => setTimeout(r, 320)),
     ]);
+    const ok = applyProbeStatus(status);
     setRetrying(false);
     if (ok) {
       setFeedback({ message: 'Connected! You are back online.', type: 'success' });
+    } else if (status === 'session_check') {
+      setFeedback({
+        message: 'Browser session needs verification. Click Refresh Session to connect online.',
+        type: 'info',
+      });
+    } else if (status === 'server_unreachable') {
+      setFeedback({
+        message:
+          'Your internet works, but the online game server is unreachable or not published yet. You can register/log in locally or retry!',
+        type: 'info',
+      });
     } else {
       setFeedback({
         message: 'Oops... Please Connect Back to Your Internet to play very well.',
@@ -122,8 +157,7 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
       checkConnection();
     };
     const handleOffline = () => {
-      setConnStatus('offline');
-      setBannerStatus('Oops... Please Connect Back to Your Internet to play very well.');
+      applyProbeStatus('offline');
     };
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
@@ -131,7 +165,7 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
-  }, [checkConnection]);
+  }, [applyProbeStatus, checkConnection]);
 
   // Enter key shortcut to launch game immediately when online
   useEffect(() => {
@@ -166,15 +200,19 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
     e.preventDefault();
     setBusy(true);
     setFeedback(null);
+    let response: Response | undefined;
     try {
-      const response = await fetch(apiUrl('/api/register'), {
+      response = await fetch(apiUrl('/api/register'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify({
           username: regUsername.trim(),
           email: regEmail.trim(),
         }),
       });
+      if (isLikelyNetworkOrProxyError(null, response)) {
+        throw new Error('__SERVER_UNREACHABLE__');
+      }
       const result = await response.json().catch(() => ({}));
       if (!response.ok) {
         throw new Error(result.error || 'Account service error.');
@@ -189,17 +227,44 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
       });
       setBannerStatus(`Welcome, ${result.username}! Account ready.`);
     } catch (err) {
-      const offlineMsg =
-        !navigator.onLine || err instanceof TypeError
-          ? 'Oops... Please Connect Back to Your Internet to play very well.'
-          : err instanceof Error
-          ? err.message
-          : 'Oops... Please Connect Back to Your Internet to play very well.';
-      if (!navigator.onLine || err instanceof TypeError) setConnStatus('offline');
-      setFeedback({
-        message: offlineMsg,
-        type: 'error',
-      });
+      const isNetworkIssue =
+        (err instanceof Error && err.message === '__SERVER_UNREACHABLE__') ||
+        isLikelyNetworkOrProxyError(err, response);
+
+      if (!isNetworkIssue) {
+        setFeedback({
+          message: err instanceof Error ? err.message : 'Account service error.',
+          type: 'error',
+        });
+      } else {
+        const probe = await probeServerHealth(2500);
+        if (probe === 'session_check') {
+          applyProbeStatus('session_check');
+          setFeedback({
+            message: 'Browser session needs verification before signing in online. Click Refresh Session.',
+            type: 'info',
+          });
+        } else {
+          applyProbeStatus(probe === 'online' ? 'server_unreachable' : probe);
+          const localRes = registerLocalAccount(regUsername, regEmail);
+          if (localRes.ok) {
+            setAuthPlayer(localRes.player);
+            setAuthToken(localRes.accessToken);
+            setGeneratedToken(localRes.generatedPassword);
+            setConnStatus('authenticated');
+            setFeedback({
+              message: `${localRes.message} (Saved locally — online server is currently unreachable)`,
+              type: 'success',
+            });
+            setBannerStatus(`Welcome, ${localRes.username}! Local sandbox account ready.`);
+          } else {
+            setFeedback({
+              message: localRes.error,
+              type: 'error',
+            });
+          }
+        }
+      }
     } finally {
       setBusy(false);
     }
@@ -209,15 +274,19 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
     e.preventDefault();
     setBusy(true);
     setFeedback(null);
+    let response: Response | undefined;
     try {
-      const response = await fetch(apiUrl('/api/login'), {
+      response = await fetch(apiUrl('/api/login'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify({
           username: loginUsername.trim(),
           password: loginPassword,
         }),
       });
+      if (isLikelyNetworkOrProxyError(null, response)) {
+        throw new Error('__SERVER_UNREACHABLE__');
+      }
       const result = await response.json().catch(() => ({}));
       if (!response.ok) {
         throw new Error(result.error || 'Login failed.');
@@ -236,17 +305,45 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
       });
       setBannerStatus('Account authenticated.');
     } catch (err) {
-      const offlineMsg =
-        !navigator.onLine || err instanceof TypeError
-          ? 'Oops... Please Connect Back to Your Internet to play very well.'
-          : err instanceof Error
-          ? err.message
-          : 'Oops... Please Connect Back to Your Internet to play very well.';
-      if (!navigator.onLine || err instanceof TypeError) setConnStatus('offline');
-      setFeedback({
-        message: offlineMsg,
-        type: 'error',
-      });
+      const isNetworkIssue =
+        (err instanceof Error && err.message === '__SERVER_UNREACHABLE__') ||
+        isLikelyNetworkOrProxyError(err, response);
+
+      if (!isNetworkIssue) {
+        setFeedback({
+          message: err instanceof Error ? err.message : 'Login failed.',
+          type: 'error',
+        });
+      } else {
+        const probe = await probeServerHealth(2500);
+        if (probe === 'session_check') {
+          applyProbeStatus('session_check');
+          setFeedback({
+            message: 'Browser session needs verification before logging in online. Click Refresh Session.',
+            type: 'info',
+          });
+        } else {
+          applyProbeStatus(probe === 'online' ? 'server_unreachable' : probe);
+          const localRes = loginLocalAccount(loginUsername, loginPassword);
+          if (localRes.ok) {
+            setAuthPlayer(localRes.player);
+            setAuthToken(localRes.accessToken);
+            setGeneratedToken(null);
+            setConnStatus('authenticated');
+            setLoginPassword('');
+            setFeedback({
+              message: `Welcome, ${localRes.username}! Signed in with your local account (online server unreachable).`,
+              type: 'success',
+            });
+            setBannerStatus(`Welcome, ${localRes.username}! Local sandbox account ready.`);
+          } else {
+            setFeedback({
+              message: localRes.error,
+              type: 'error',
+            });
+          }
+        }
+      }
     } finally {
       setBusy(false);
     }
@@ -256,12 +353,16 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
     e.preventDefault();
     setBusy(true);
     setFeedback(null);
+    let response: Response | undefined;
     try {
-      const response = await fetch(apiUrl('/api/recover'), {
+      response = await fetch(apiUrl('/api/recover'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify({ email: recoverEmail.trim() }),
       });
+      if (isLikelyNetworkOrProxyError(null, response)) {
+        throw new Error('__SERVER_UNREACHABLE__');
+      }
       const result = await response.json().catch(() => ({}));
       if (!response.ok) {
         throw new Error(result.error || 'Recovery failed.');
@@ -272,17 +373,22 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
       });
       setBannerStatus('Recovery request processed.');
     } catch (err) {
-      const offlineMsg =
-        !navigator.onLine || err instanceof TypeError
-          ? 'Oops... Please Connect Back to Your Internet to play very well.'
-          : err instanceof Error
-          ? err.message
-          : 'Oops... Please Connect Back to Your Internet to play very well.';
-      if (!navigator.onLine || err instanceof TypeError) setConnStatus('offline');
-      setFeedback({
-        message: offlineMsg,
-        type: 'error',
-      });
+      const isNetworkIssue =
+        (err instanceof Error && err.message === '__SERVER_UNREACHABLE__') ||
+        isLikelyNetworkOrProxyError(err, response);
+
+      if (!isNetworkIssue) {
+        setFeedback({
+          message: err instanceof Error ? err.message : 'Recovery failed.',
+          type: 'error',
+        });
+      } else {
+        const localRes = recoverLocalAccount(recoverEmail);
+        setFeedback({
+          message: localRes.ok ? localRes.message : localRes.error,
+          type: localRes.ok ? 'success' : 'error',
+        });
+      }
     } finally {
       setBusy(false);
     }
@@ -300,9 +406,15 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
 
   const connLabel =
     connStatus === 'authenticated'
-      ? `Account service: authenticated (${authPlayer?.username || 'Player'})`
+      ? authToken?.startsWith('local_')
+        ? `Account service: local sandbox (${authPlayer?.username || 'Player'})`
+        : `Account service: authenticated (${authPlayer?.username || 'Player'})`
       : connStatus === 'online'
       ? 'Account service: online'
+      : connStatus === 'session_check'
+      ? 'Account service: session refresh needed'
+      : connStatus === 'server_unreachable'
+      ? 'Account service: server unreachable (local sandbox ready)'
       : connStatus === 'offline'
       ? 'Account service: offline'
       : 'Account service: checking...';
@@ -562,14 +674,23 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
                       </button>
                     </div>
                   )}
-                  {connStatus === 'offline' && (
+                  {connStatus === 'session_check' && (
+                    <button
+                      type="button"
+                      onClick={() => window.location.reload()}
+                      className="game-btn px-3 py-1.5 rounded-[3px] text-xs font-bold cursor-pointer"
+                    >
+                      Refresh Session
+                    </button>
+                  )}
+                  {(connStatus === 'offline' || connStatus === 'server_unreachable') && (
                     <button
                       type="button"
                       disabled={retrying}
                       onClick={handleRetryConnection}
                       className="game-btn px-3 py-1.5 rounded-[3px] text-xs font-bold cursor-pointer"
                     >
-                      {retrying ? 'Retrying...' : 'Retry Connection'}
+                      {retrying ? 'Retrying...' : 'Retry Online'}
                     </button>
                   )}
                 </div>
@@ -599,6 +720,8 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
                       ? 'text-emerald-400'
                       : connStatus === 'offline'
                       ? 'text-rose-400'
+                      : connStatus === 'server_unreachable' || connStatus === 'session_check'
+                      ? 'text-amber-300'
                       : 'text-[#facc15]'
                   }`}
                 >
@@ -606,10 +729,14 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
                 </p>
               </div>
 
-              {connStatus === 'offline' ? (
-                <div className="p-3.5 bg-[#450a0a]/85 border border-[#ef4444]/60 rounded-[3px] space-y-2.5">
+              {connStatus === 'offline' || connStatus === 'server_unreachable' || connStatus === 'session_check' ? (
+                <div className="p-3.5 bg-[#2a1215]/90 border border-[#ef4444]/60 rounded-[3px] space-y-2.5">
                   <p className="text-sm font-semibold text-[#fecaca]">
-                    Oops... Please Connect Back to Your Internet to play online, or jump into Offline Sandbox mode!
+                    {connStatus === 'session_check'
+                      ? 'Your browser needs a quick page refresh to verify your online session.'
+                      : connStatus === 'server_unreachable'
+                      ? 'Your internet is connected, but the live multiplayer server is currently unreachable. Play in Offline Sandbox or retry!'
+                      : 'Oops... Please Connect Back to Your Internet to play online, or jump into Offline Sandbox mode!'}
                   </p>
                   <div className="flex flex-col sm:flex-row gap-2">
                     <button
@@ -617,16 +744,26 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
                       onClick={() => onStartGame(authPlayer, authToken, 'WINTER')}
                       className="flex-1 h-11 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 border-2 border-emerald-900 text-white text-sm font-bold cursor-pointer"
                     >
-                      Play Offline Sandbox
+                      {authPlayer ? `Play Sandbox (${authPlayer.username})` : 'Play Offline Sandbox'}
                     </button>
-                    <button
-                      type="button"
-                      disabled={retrying}
-                      onClick={handleRetryConnection}
-                      className="h-11 px-4 rounded-[3px] game-btn text-sm font-bold cursor-pointer disabled:opacity-60"
-                    >
-                      {retrying ? 'Retrying...' : 'Retry Online'}
-                    </button>
+                    {connStatus === 'session_check' ? (
+                      <button
+                        type="button"
+                        onClick={() => window.location.reload()}
+                        className="h-11 px-4 rounded-[3px] game-btn text-sm font-bold cursor-pointer"
+                      >
+                        Refresh Session
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={retrying}
+                        onClick={handleRetryConnection}
+                        className="h-11 px-4 rounded-[3px] game-btn text-sm font-bold cursor-pointer disabled:opacity-60"
+                      >
+                        {retrying ? 'Retrying...' : 'Retry Online'}
+                      </button>
+                    )}
                   </div>
                 </div>
               ) : (
