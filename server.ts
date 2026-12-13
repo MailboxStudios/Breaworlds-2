@@ -88,7 +88,11 @@ interface VendingMachineData {
   owner: string;
   itemId: string | null;
   stock: number;
-  priceGems: number;
+  currency?: 'world_lock' | 'titanium_lock';
+  priceLocks?: number;
+  earnedWorldLocks?: number;
+  earnedTitaniumLocks?: number;
+  priceGems?: number;
 }
 
 interface StoredWorld {
@@ -481,6 +485,16 @@ async function startServer() {
 
   const app = express();
   app.use(express.json({ limit: '2mb' }));
+  app.use((req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -771,6 +785,30 @@ async function startServer() {
       updatedAt: w.updatedAt,
     }));
     res.json({ worlds: list });
+  });
+
+  app.get('/api/staff', (_req, res) => {
+    const staffMap = new Map<string, { username: string; world: string }>();
+    const allWorldNames = new Set<string>([...worldPlayers.keys(), ...worldSubscribers.keys()]);
+    for (const wName of allWorldNames) {
+      for (const p of pruneAndGetPlayers(wName)) {
+        const key = p.username.toLowerCase();
+        if (STUDIO_GEM_BONUS_ACCOUNTS.has(key) && !staffMap.has(key)) {
+          staffMap.set(key, { username: p.username, world: wName });
+        }
+      }
+      const subs = worldSubscribers.get(wName);
+      if (subs) {
+        for (const sub of subs) {
+          const key = sub.username.toLowerCase();
+          if (STUDIO_GEM_BONUS_ACCOUNTS.has(key) && !staffMap.has(key)) {
+            staffMap.set(key, { username: sub.username, world: wName });
+          }
+        }
+      }
+    }
+    const staff = Array.from(staffMap.values());
+    res.json({ count: staff.length, staff });
   });
 
   app.get('/api/worlds/:name', async (req, res) => {
@@ -1150,7 +1188,7 @@ async function startServer() {
       pushWorldChat(worldClean, {
         id: `mod_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
         sender: 'System',
-        text: `[MOD] ${account.username} banned ${displayTarget} (${reason}).`,
+        text: `${account.username} banned ${displayTarget} (${reason}).`,
         kind: 'system',
         timestamp: Date.now(),
       });
@@ -1179,7 +1217,7 @@ async function startServer() {
       pushWorldChat(worldClean, {
         id: `mod_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
         sender: 'System',
-        text: `[MOD] ${account.username} muted ${displayTarget} for ${minutes}m.`,
+        text: `${account.username} muted ${displayTarget} for ${minutes}m.`,
         kind: 'system',
         timestamp: Date.now(),
       });
@@ -1219,7 +1257,7 @@ async function startServer() {
       pushWorldChat(worldClean, {
         id: `mod_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
         sender: 'System',
-        text: `[MOD] ${account.username} zapped ${displayTarget} back to the White Door!`,
+        text: `${account.username} zapped ${displayTarget} back to the White Door!`,
         kind: 'system',
         timestamp: Date.now(),
       });
@@ -1332,30 +1370,76 @@ async function startServer() {
     }
     if (!existing.vendingMachines) existing.vendingMachines = {};
     const key = `${tx},${ty}`;
-    const cur = existing.vendingMachines[key] || {
+    const cur: VendingMachineData = existing.vendingMachines[key] || {
       owner: existing.smallLocks.find((l) => l.x === tx && l.y === ty)?.owner || existing.owner || username,
       itemId: null,
       stock: 0,
-      priceGems: 10,
+      currency: 'world_lock',
+      priceLocks: 1,
+      earnedWorldLocks: 0,
+      earnedTitaniumLocks: 0,
     };
-    if (cur.owner !== username && !isModAccount(authAcc)) {
+    if (cur.owner.toLowerCase() !== username.toLowerCase() && !isModAccount(authAcc)) {
       res.status(403).json({ error: `Only ${cur.owner} can configure this vending machine.` });
       return;
     }
 
     const action = typeof req.body?.action === 'string' ? req.body.action : 'stock';
+    if (action === 'collect') {
+      const earnedWL = Math.max(0, Math.floor(cur.earnedWorldLocks || 0));
+      const earnedTL = Math.max(0, Math.floor(cur.earnedTitaniumLocks || 0));
+      if (earnedWL <= 0 && earnedTL <= 0) {
+        res.status(400).json({ error: 'No earned World Locks or Titanium Locks to collect.' });
+        return;
+      }
+      cur.earnedWorldLocks = 0;
+      cur.earnedTitaniumLocks = 0;
+      if (authAcc) {
+        if (earnedWL > 0) {
+          authAcc.profile.inventory.world_lock = (authAcc.profile.inventory.world_lock || 0) + earnedWL;
+        }
+        if (earnedTL > 0) {
+          authAcc.profile.inventory.titanium_lock = (authAcc.profile.inventory.titanium_lock || 0) + earnedTL;
+        }
+      }
+      existing.vendingMachines[key] = cur;
+      existing.updatedAt = new Date().toISOString();
+      await saveStore();
+      broadcastWorldEvent(clean, 'world_update', { world: existing });
+      res.json({
+        ok: true,
+        world: existing,
+        collectedWorldLocks: earnedWL,
+        collectedTitaniumLocks: earnedTL,
+        player: authAcc?.profile,
+      });
+      return;
+    }
+
     if (action === 'withdraw') {
-      if (!cur.itemId || cur.stock <= 0) {
-        res.status(400).json({ error: 'Nothing in stock to withdraw.' });
+      const earnedWL = Math.max(0, Math.floor(cur.earnedWorldLocks || 0));
+      const earnedTL = Math.max(0, Math.floor(cur.earnedTitaniumLocks || 0));
+      if ((!cur.itemId || cur.stock <= 0) && earnedWL <= 0 && earnedTL <= 0) {
+        res.status(400).json({ error: 'Nothing in stock or earned locks to withdraw.' });
         return;
       }
       const returnedItemId = cur.itemId;
-      const returnedCount = cur.stock;
+      const returnedCount = Math.max(0, Math.floor(cur.stock || 0));
       cur.stock = 0;
       cur.itemId = null;
+      cur.earnedWorldLocks = 0;
+      cur.earnedTitaniumLocks = 0;
       if (authAcc) {
-        authAcc.profile.inventory[returnedItemId] =
-          (authAcc.profile.inventory[returnedItemId] || 0) + returnedCount;
+        if (returnedItemId && returnedCount > 0) {
+          authAcc.profile.inventory[returnedItemId] =
+            (authAcc.profile.inventory[returnedItemId] || 0) + returnedCount;
+        }
+        if (earnedWL > 0) {
+          authAcc.profile.inventory.world_lock = (authAcc.profile.inventory.world_lock || 0) + earnedWL;
+        }
+        if (earnedTL > 0) {
+          authAcc.profile.inventory.titanium_lock = (authAcc.profile.inventory.titanium_lock || 0) + earnedTL;
+        }
       }
       existing.vendingMachines[key] = cur;
       existing.updatedAt = new Date().toISOString();
@@ -1366,6 +1450,8 @@ async function startServer() {
         world: existing,
         returnedItemId,
         returnedCount,
+        collectedWorldLocks: earnedWL,
+        collectedTitaniumLocks: earnedTL,
         player: authAcc?.profile,
       });
       return;
@@ -1374,8 +1460,12 @@ async function startServer() {
     const itemId = typeof req.body?.itemId === 'string' ? req.body.itemId.trim().slice(0, 48) : cur.itemId;
     const addStockRaw = Number(req.body?.addStock);
     const addStock = Number.isFinite(addStockRaw) ? Math.max(0, Math.floor(addStockRaw)) : 0;
-    const priceRaw = Number(req.body?.priceGems);
-    const priceGems = Number.isFinite(priceRaw) ? Math.min(100000, Math.max(1, Math.floor(priceRaw))) : cur.priceGems || 10;
+    const currency: 'world_lock' | 'titanium_lock' =
+      req.body?.currency === 'titanium_lock' ? 'titanium_lock' : 'world_lock';
+    const priceRaw = Number(req.body?.priceLocks ?? req.body?.priceGems);
+    const priceLocks = Number.isFinite(priceRaw)
+      ? Math.min(999, Math.max(1, Math.floor(priceRaw)))
+      : Math.max(1, Math.floor(cur.priceLocks ?? 1));
 
     if (!itemId || itemId === 'fist' || itemId === 'wrench') {
       res.status(400).json({ error: 'Select a valid item to sell.' });
@@ -1398,7 +1488,10 @@ async function startServer() {
       owner: cur.owner,
       itemId,
       stock: (cur.itemId === itemId ? cur.stock : 0) + addStock,
-      priceGems,
+      currency,
+      priceLocks,
+      earnedWorldLocks: cur.earnedWorldLocks || 0,
+      earnedTitaniumLocks: cur.earnedTitaniumLocks || 0,
     };
     existing.updatedAt = new Date().toISOString();
     await saveStore();
@@ -1429,19 +1522,33 @@ async function startServer() {
       res.status(400).json({ error: 'Not enough stock in this vending machine.' });
       return;
     }
-    const totalCost = vend.priceGems * qty;
+    const currency: 'world_lock' | 'titanium_lock' =
+      vend.currency === 'titanium_lock' ? 'titanium_lock' : 'world_lock';
+    const lockLabel = currency === 'titanium_lock' ? 'Titanium Lock' : 'World Lock';
+    const unitPrice = Math.max(1, Math.floor(vend.priceLocks ?? 1));
+    const totalCost = unitPrice * qty;
+
     if (authAcc) {
-      if (authAcc.profile.gems < totalCost) {
-        res.status(400).json({ error: `Need ${totalCost} Gems!` });
+      const buyerLocks = authAcc.profile.inventory[currency] || 0;
+      if (buyerLocks < totalCost) {
+        res.status(400).json({
+          error: `Need ${totalCost} ${lockLabel}${totalCost === 1 ? '' : 's'}!`,
+        });
         return;
       }
-      authAcc.profile.gems -= totalCost;
+      authAcc.profile.inventory[currency] = buyerLocks - totalCost;
       authAcc.profile.inventory[vend.itemId] = (authAcc.profile.inventory[vend.itemId] || 0) + qty;
     }
 
-    const sellerAcc = store.accounts[vend.owner.toLowerCase()];
-    if (sellerAcc && sellerAcc.username.toLowerCase() !== buyerName.toLowerCase()) {
-      sellerAcc.profile.gems += totalCost;
+    if (vend.owner.toLowerCase() !== buyerName.toLowerCase()) {
+      if (currency === 'titanium_lock') {
+        vend.earnedTitaniumLocks = (vend.earnedTitaniumLocks || 0) + totalCost;
+      } else {
+        vend.earnedWorldLocks = (vend.earnedWorldLocks || 0) + totalCost;
+      }
+    } else if (authAcc) {
+      // Owner buying from own machine keeps their locks intact
+      authAcc.profile.inventory[currency] = (authAcc.profile.inventory[currency] || 0) + totalCost;
     }
 
     vend.stock -= qty;
@@ -1453,6 +1560,7 @@ async function startServer() {
       world: existing,
       itemId: vend.itemId,
       qty,
+      currency,
       totalCost,
       player: authAcc?.profile,
     });
@@ -1464,6 +1572,20 @@ async function startServer() {
     const existing = store.worlds[clean];
     if (!existing) {
       res.status(404).json({ error: 'World not found' });
+      return;
+    }
+    const authAcc = getAuthAccount(req);
+    const username =
+      authAcc?.username ||
+      (typeof req.body?.username === 'string' ? req.body.username.trim().slice(0, 24) : '');
+    const lowerUser = username.toLowerCase();
+    const hasAccess =
+      !existing.owner ||
+      isModAccount(authAcc) ||
+      existing.owner.toLowerCase() === lowerUser ||
+      (existing.worldAccess || []).some((u) => u.toLowerCase() === lowerUser);
+    if (!hasAccess) {
+      res.status(403).json({ error: `Only ${existing.owner} or trusted builders can edit signs here.` });
       return;
     }
     const tx = Number(req.body?.tx);
@@ -1504,6 +1626,10 @@ async function startServer() {
 
     if (Array.isArray(body?.tiles) && body.tiles.length === WORLD_WIDTH * WORLD_HEIGHT) {
       existing.tiles = body.tiles;
+      existing.tiles[existing.spawnY * WORLD_WIDTH + existing.spawnX] = 'white_door';
+      if (existing.spawnY + 1 < WORLD_HEIGHT) {
+        existing.tiles[(existing.spawnY + 1) * WORLD_WIDTH + existing.spawnX] = 'bedrock';
+      }
       if (existing.vendingMachines) {
         for (const k of Object.keys(existing.vendingMachines)) {
           const [kx, ky] = k.split(',').map(Number);
@@ -1650,7 +1776,17 @@ async function startServer() {
     for (const p of candidates) {
       try {
         const st = await fs.stat(p);
-        if (st.size > 1024) return p;
+        if (st.size < 10000) continue;
+        const fh = await fs.open(p, 'r');
+        try {
+          const magic = Buffer.alloc(4);
+          await fh.read(magic, 0, 4, 0);
+          if (magic[0] === 0x50 && magic[1] === 0x4b && magic[2] === 0x03 && magic[3] === 0x04) {
+            return p;
+          }
+        } finally {
+          await fh.close();
+        }
       } catch {
         // try next candidate
       }
@@ -1658,9 +1794,17 @@ async function startServer() {
     return null;
   };
 
+  const resolveExternalApkUrl = (): string | null => {
+    const raw = process.env.ANDROID_APK_URL?.trim();
+    if (!raw || !/^https?:\/\/.+\.apk(\?.*)?$/i.test(raw)) {
+      return null;
+    }
+    return raw;
+  };
+
   app.get('/api/download/status', async (_req, res) => {
     const localApk = await resolveAndroidApk();
-    const externalApkUrl = process.env.ANDROID_APK_URL?.trim() || null;
+    const externalApkUrl = resolveExternalApkUrl();
     res.json({
       exeAvailable: true,
       apkAvailable: Boolean(localApk || externalApkUrl),
@@ -1672,11 +1816,12 @@ async function startServer() {
     const localApk = await resolveAndroidApk();
     if (localApk) {
       res.setHeader('Content-Type', 'application/vnd.android.package-archive');
-      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'no-store');
       res.download(localApk, 'Breaworlds 2.apk');
       return;
     }
-    const externalApkUrl = process.env.ANDROID_APK_URL?.trim();
+    const externalApkUrl = resolveExternalApkUrl();
     if (externalApkUrl) {
       res.redirect(302, externalApkUrl);
       return;
@@ -1684,14 +1829,64 @@ async function startServer() {
     res.status(404).json({
       available: false,
       error:
-        'Signed Breaworlds 2.apk has not been attached on this host yet. Build via GitHub Actions ("Build Breaworlds 2 Android APK") or android/build-apk.bat.',
+        'Signed Breaworlds 2.apk is not attached yet. Please install from the browser menu or build via GitHub Actions.',
     });
   });
 
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API route not found' });
+  });
+
   if (process.env.NODE_ENV !== 'production') {
+    app.get('/@vite/client', (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.send(
+        [
+          'export class ErrorOverlay {}',
+          'export function createHotContext() {',
+          '  return {',
+          '    data: {},',
+          '    accept() {},',
+          '    acceptExports() {},',
+          '    dispose() {},',
+          '    prune() {},',
+          '    decline() {},',
+          '    invalidate() {},',
+          '    on() {},',
+          '    off() {},',
+          '    send() {},',
+          '  };',
+          '}',
+          'export function injectQuery(url) { return url; }',
+          'const sheetsMap = new Map();',
+          'export function updateStyle(id, content) {',
+          '  let style = sheetsMap.get(id);',
+          '  if (!style) {',
+          '    style = document.createElement("style");',
+          '    style.setAttribute("type", "text/css");',
+          '    style.setAttribute("data-vite-dev-id", id);',
+          '    style.textContent = content;',
+          '    document.head.appendChild(style);',
+          '  } else {',
+          '    style.textContent = content;',
+          '  }',
+          '  sheetsMap.set(id, style);',
+          '}',
+          'export function removeStyle(id) {',
+          '  const style = sheetsMap.get(id);',
+          '  if (style) {',
+          '    style.remove();',
+          '    sheetsMap.delete(id);',
+          '  }',
+          '}',
+        ].join('\n'),
+      );
+    });
+
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);

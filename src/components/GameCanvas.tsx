@@ -145,6 +145,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       touchControlsRef.current = { left: false, right: false, jump: false, punch: false };
       simRef.current.mouseDownLeft = false;
       simRef.current.mouseDownRight = false;
+      simRef.current.clickLeftQueued = false;
+      simRef.current.clickRightQueued = false;
+      simRef.current.punchQueued = false;
     }
   }, [paused]);
 
@@ -171,7 +174,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   // Physics & simulation state stored purely in a ref
   const simRef = useRef({
     px: world.spawnX * TILE_SIZE + 6,
-    py: world.spawnY * TILE_SIZE - 6,
+    py: world.spawnY * TILE_SIZE + (TILE_SIZE - 32 - 0.5),
     vx: 0,
     vy: 0,
     w: 24,
@@ -196,6 +199,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     mouseY: 0,
     mouseDownLeft: false,
     mouseDownRight: false,
+    clickLeftQueued: false,
+    clickRightQueued: false,
+    punchQueued: false,
     actionCooldown: 0,
     damageMap: new Map<string, { hits: number; flashUntil: number }>(),
     drops: [] as DroppedEntity[],
@@ -226,13 +232,28 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   useEffect(() => {
     const s = simRef.current;
     s.px = world.spawnX * TILE_SIZE + 6;
-    s.py = world.spawnY * TILE_SIZE - 4;
+    let spawnPy = world.spawnY * TILE_SIZE + (TILE_SIZE - s.h - 0.5);
+    for (let step = 0; step < 6; step++) {
+      const checkRow = Math.floor(spawnPy / TILE_SIZE);
+      const tileAtHead =
+        checkRow >= 0 && checkRow < world.height
+          ? world.tiles[checkRow * world.width + world.spawnX]
+          : 'air';
+      if (!tileAtHead || tileAtHead === 'air' || !ITEMS[tileAtHead]?.solid) {
+        break;
+      }
+      spawnPy -= TILE_SIZE;
+    }
+    s.py = Math.max(0, spawnPy);
     s.vx = 0;
     s.vy = 0;
     s.hp = 3;
     s.invulnTimer = 0.6;
     s.drops = [];
     s.damageMap.clear();
+    s.clickLeftQueued = false;
+    s.clickRightQueued = false;
+    s.punchQueued = false;
     onHealthChangeRef.current(3);
   }, [world.name, world.spawnX, world.spawnY, onRespawnTrigger]);
 
@@ -355,6 +376,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       heldKeys.clear();
       simRef.current.mouseDownLeft = false;
       simRef.current.mouseDownRight = false;
+      simRef.current.clickLeftQueued = false;
+      simRef.current.clickRightQueued = false;
+      simRef.current.punchQueued = false;
     };
 
     const updateMousePos = (e: MouseEvent) => {
@@ -365,8 +389,14 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
     const onMouseDown = (e: MouseEvent) => {
       updateMousePos(e);
-      if (e.button === 0) simRef.current.mouseDownLeft = true;
-      if (e.button === 2) simRef.current.mouseDownRight = true;
+      if (e.button === 0) {
+        simRef.current.mouseDownLeft = true;
+        simRef.current.clickLeftQueued = true;
+      }
+      if (e.button === 2) {
+        simRef.current.mouseDownRight = true;
+        simRef.current.clickRightQueued = true;
+      }
     };
 
     const onMouseUp = (e: MouseEvent) => {
@@ -392,6 +422,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       e.preventDefault();
       updateTouchPos(e);
       simRef.current.mouseDownLeft = true;
+      simRef.current.clickLeftQueued = true;
     };
 
     const onTouchMove = (e: TouchEvent) => {
@@ -400,8 +431,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       updateTouchPos(e);
     };
 
-    const onTouchEnd = () => {
-      simRef.current.mouseDownLeft = false;
+    const onTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length === 0) {
+        simRef.current.mouseDownLeft = false;
+      }
     };
 
     window.addEventListener('keydown', onKeyDown);
@@ -424,14 +457,19 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     };
 
     const canEditTile = (w: WorldData, tx: number, ty: number, username: string): boolean => {
-      if (w.owner && w.owner !== username && !(w.worldAccess || []).includes(username)) {
+      const lowUser = username.toLowerCase();
+      if (
+        w.owner &&
+        w.owner.toLowerCase() !== lowUser &&
+        !(w.worldAccess || []).some((n) => n.toLowerCase() === lowUser)
+      ) {
         return false;
       }
       for (const lock of w.smallLocks) {
         const radius = lock.radius ?? 4;
         if (
-          lock.owner !== username &&
-          !(lock.access || []).includes(username) &&
+          lock.owner.toLowerCase() !== lowUser &&
+          !(lock.access || []).some((n) => n.toLowerCase() === lowUser) &&
           Math.abs(lock.x - tx) <= radius &&
           Math.abs(lock.y - ty) <= radius
         ) {
@@ -443,7 +481,13 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
     const persistWorldSoon = (w: WorldData) => {
       simRef.current.worldDirty = true;
-      onWorldMutatedRef.current({ ...w });
+      onWorldMutatedRef.current({
+        ...w,
+        tiles: [...w.tiles],
+        bgTiles: [...w.bgTiles],
+        trees: w.trees.map((t) => ({ ...t })),
+        smallLocks: w.smallLocks.map((l) => ({ ...l })),
+      });
     };
 
     const handleTileAction = (tx: number, ty: number, forcePunch: boolean) => {
@@ -545,9 +589,12 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           });
           return;
         }
+        const lowUser = p.username.toLowerCase();
         if (
           w.invisibleLock &&
-          (w.owner === p.username || (w.worldAccess || []).includes(p.username)) &&
+          ((w.owner && w.owner.toLowerCase() === lowUser) ||
+            (w.worldAccess || []).some((n) => n.toLowerCase() === lowUser) ||
+            isCreatorMod(p.username)) &&
           (!tileId || tileId === 'air' || tileId === 'white_door')
         ) {
           onWrenchInspectRef.current?.({
@@ -584,6 +631,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       const canEdit = canEditTile(w, tx, ty, p.username);
       if (!canEdit && (tileId === 'vending_machine' || tileId === 'vending_lock')) {
         s.mouseDownLeft = false;
+        s.clickLeftQueued = false;
+        s.clickRightQueued = false;
         const lockOwner = w.smallLocks.find((l) => l.x === tx && l.y === ty)?.owner;
         const vendOwner = w.vendingMachines?.[`${tx},${ty}`]?.owner || lockOwner || w.owner || 'Shopkeeper';
         onWrenchInspectRef.current?.({
@@ -668,9 +717,19 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         const blockItem = ITEMS[tileId];
         if (!blockItem) return;
 
-        // Prevent breaking Vending Machine / Vending Lock while it still holds items!
-        if ((tileId === 'vending_machine' || tileId === 'vending_lock') && (w.vendingMachines?.[`${tx},${ty}`]?.stock || 0) > 0) {
-          onToastRef.current('Withdraw items from the Vending Machine with your Wrench before breaking it!', 'warn');
+        // Prevent breaking Vending Machine / Vending Lock while it still holds stock or uncollected locks!
+        const vendData = w.vendingMachines?.[`${tx},${ty}`];
+        if (
+          (tileId === 'vending_machine' || tileId === 'vending_lock') &&
+          vendData &&
+          ((vendData.stock || 0) > 0 ||
+            (vendData.earnedWorldLocks || 0) > 0 ||
+            (vendData.earnedTitaniumLocks || 0) > 0)
+        ) {
+          onToastRef.current(
+            'Withdraw items and collect earned locks with your Wrench before breaking it!',
+            'warn',
+          );
           return;
         }
 
@@ -689,8 +748,15 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             w.owner = null;
             w.worldLockPos = null;
             w.worldLockId = null;
+            w.worldAccess = [];
           } else if (isAreaLockTile) {
             w.smallLocks = w.smallLocks.filter((l) => !(l.x === tx && l.y === ty));
+          }
+          if (tileId === 'vending_machine' || tileId === 'vending_lock') {
+            if (w.vendingMachines) delete w.vendingMachines[key];
+          }
+          if (tileId === 'sign_block' && w.signs) {
+            delete w.signs[key];
           }
 
           spawnDrop('item', (tx + 0.5) * TILE_SIZE, (ty + 0.5) * TILE_SIZE, 0, tileId);
@@ -830,12 +896,19 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           w.owner = p.username;
           w.worldLockPos = { x: tx, y: ty };
           w.worldLockId = activeItem.id;
+          w.worldAccess = [];
           gameAudio.playLock();
           onToastRef.current(`World "${w.name}" claimed with ${activeItem.name}!`, 'good');
         } else if (activeItem.category === 'lock') {
+          const lowUser = p.username.toLowerCase();
           const newRadius = activeItem.lockRadius ?? 4;
           const overlapsOtherLock = w.smallLocks.some((l) => {
-            if (l.owner === p.username || (l.access || []).includes(p.username)) return false;
+            if (
+              l.owner.toLowerCase() === lowUser ||
+              (l.access || []).some((n) => n.toLowerCase() === lowUser)
+            ) {
+              return false;
+            }
             const otherR = l.radius ?? 4;
             return Math.abs(l.x - tx) <= newRadius + otherR && Math.abs(l.y - ty) <= newRadius + otherR;
           });
@@ -1107,20 +1180,34 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           s.punchTimer = Math.max(0, s.punchTimer - dt);
           s.actionCooldown = Math.max(0, s.actionCooldown - dt);
 
-          // Handle mouse/keyboard/touch punch or place
+          // Handle mouse/keyboard/touch punch or place (never drops fast clicks/taps)
           const touchPunching = touchControlsRef.current.punch;
-          if (s.actionCooldown <= 0 && (s.mouseDownLeft || s.mouseDownRight || punchJustPressed || touchPunching)) {
-            if (punchJustPressed || touchPunching) {
+          const anyActionRequested =
+            s.mouseDownLeft ||
+            s.mouseDownRight ||
+            s.clickLeftQueued ||
+            s.clickRightQueued ||
+            punchJustPressed ||
+            s.punchQueued ||
+            touchPunching;
+          if (s.actionCooldown <= 0 && anyActionRequested) {
+            const doDirectionalPunch = punchJustPressed || s.punchQueued || touchPunching;
+            const forceRightPunch = s.mouseDownRight || s.clickRightQueued;
+            punchJustPressed = false;
+            s.punchQueued = false;
+            s.clickLeftQueued = false;
+            s.clickRightQueued = false;
+
+            if (doDirectionalPunch) {
               const targetX = Math.floor((s.px + s.w / 2 + s.facing * TILE_SIZE) / TILE_SIZE);
               const targetY = Math.floor((s.py + s.h / 2) / TILE_SIZE);
               handleTileAction(targetX, targetY, true);
-              punchJustPressed = false;
             } else {
               const worldMouseX = s.mouseX + s.camX;
               const worldMouseY = s.mouseY + s.camY;
               const tx = Math.floor(worldMouseX / TILE_SIZE);
               const ty = Math.floor(worldMouseY / TILE_SIZE);
-              handleTileAction(tx, ty, s.mouseDownRight);
+              handleTileAction(tx, ty, forceRightPunch);
             }
             s.actionCooldown = 0.16;
           }
@@ -1132,7 +1219,14 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             const d = s.drops[i];
             d.age += dt;
             d.vy = Math.min(480, d.vy + 900 * dt);
-            d.x += d.vx * dt;
+            const prevDx = d.x;
+            d.x = Math.max(12, Math.min(w.width * TILE_SIZE - 12, d.x + d.vx * dt));
+            const sideTx = Math.floor(d.x / TILE_SIZE);
+            const sideTy = Math.floor(d.y / TILE_SIZE);
+            if (isSolidAt(w, sideTx, sideTy)) {
+              d.x = prevDx;
+              d.vx = 0;
+            }
             d.y += d.vy * dt;
             d.vx *= Math.pow(0.05, dt);
 
@@ -1864,7 +1958,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         fallbackColor: string,
       ) => {
         const mod = isCreatorMod(username);
-        const label = mod ? `[MOD] ${username}` : username;
+        const label = username;
         ctx.font = '600 12px Fredoka, Inter, sans-serif';
         ctx.textAlign = 'center';
         ctx.fillStyle = 'rgba(0, 0, 0, 0.78)';
@@ -2026,6 +2120,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     touchControlsRef.current[key] = down;
     if (key === 'jump' && down) {
       simRef.current.jumpBuffer = 0.12;
+    }
+    if (key === 'punch' && down) {
+      simRef.current.punchQueued = true;
     }
   };
 

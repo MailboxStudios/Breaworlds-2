@@ -434,7 +434,7 @@ export const ITEMS: Record<string, GameItem> = {
     hardness: 4,
     solid: true,
     rarity: 4,
-    description: 'Stock items & set Gem prices with your Wrench so visitors can buy anytime!',
+    description: 'Stock items & set World Lock / Titanium Lock prices with your Wrench so visitors can buy anytime!',
   },
 
   // ================= SEEDS =================
@@ -756,7 +756,7 @@ export const ITEMS: Record<string, GameItem> = {
     hardness: 0,
     solid: false,
     rarity: 5,
-    description: 'Ruby-inlaid sovereign crown of Breaworlds.',
+    description: 'Ruby-inlaid sovereign crown of Breaworlds 2.',
   },
   golden_pickaxe: {
     id: 'golden_pickaxe',
@@ -1125,7 +1125,7 @@ export const SHOP_PRODUCTS: ShopProduct[] = [
     name: 'Vending Lock',
     category: 'locks',
     price: 120,
-    description: 'Locks a 3x3 stall & lets visitors buy your items for Gems!',
+    description: 'Locks a 3x3 stall & lets visitors buy your items for World Locks or Titanium Locks!',
     rewardItems: { vending_lock: 1 },
   },
   {
@@ -1149,7 +1149,7 @@ export const SHOP_PRODUCTS: ShopProduct[] = [
     name: 'Vending Machine',
     category: 'locks',
     price: 180,
-    description: 'Place & wrench to sell any blocks, seeds, or wearables for Gems!',
+    description: 'Place & wrench to sell any blocks, seeds, or wearables for World Locks or Titanium Locks!',
     rewardItems: { vending_machine: 1 },
   },
 
@@ -1361,7 +1361,7 @@ export const SHOP_PRODUCTS: ShopProduct[] = [
     name: 'Royal Gold Crown',
     category: 'gear',
     price: 500,
-    description: 'Ruby-inlaid sovereign crown of Breaworlds.',
+    description: 'Ruby-inlaid sovereign crown of Breaworlds 2.',
     rewardItems: { crown_gold: 1 },
     wearableSlot: 'hat',
     wearableId: 'crown_gold',

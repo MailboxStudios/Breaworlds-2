@@ -3,6 +3,7 @@ import { BreaworldsLogo } from './BreaworldsLogo';
 import { PWAInstallButton } from './PWAInstallButton';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import { gameAudio } from '../game/audio';
+import { apiUrl } from '../game/api';
 import { PlayerProfile } from '../game/types';
 
 type PortalTab = 'login' | 'register' | 'recover' | 'community';
@@ -78,7 +79,7 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
       return false;
     }
     try {
-      const res = await fetch('/api/health', { credentials: 'same-origin', cache: 'no-store' });
+      const res = await fetch(apiUrl('/api/health'), { cache: 'no-store' });
       if (!res.ok) throw new Error('Offline');
       const data = await res.json();
       if (data.status === 'online') {
@@ -166,7 +167,7 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
     setBusy(true);
     setFeedback(null);
     try {
-      const response = await fetch('/api/register', {
+      const response = await fetch(apiUrl('/api/register'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -183,7 +184,7 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
       setGeneratedToken(result.generatedPassword || null);
       setConnStatus('authenticated');
       setFeedback({
-        message: result.message || 'Registration completed! Click Enter Breaworlds to play.',
+        message: result.message || 'Registration completed! Click Play to enter Breaworlds 2.',
         type: 'success',
       });
       setBannerStatus(`Welcome, ${result.username}! Account ready.`);
@@ -209,7 +210,7 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
     setBusy(true);
     setFeedback(null);
     try {
-      const response = await fetch('/api/login', {
+      const response = await fetch(apiUrl('/api/login'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -256,7 +257,7 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
     setBusy(true);
     setFeedback(null);
     try {
-      const response = await fetch('/api/recover', {
+      const response = await fetch(apiUrl('/api/recover'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: recoverEmail.trim() }),
@@ -332,7 +333,7 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
       <header className="relative z-10 w-full px-1 pt-1 sm:px-2 sm:pt-1.5">
         <div className="server-banner w-full max-w-[1440px] mx-auto min-h-20 sm:h-24 flex flex-col justify-between px-3.5 py-2">
           <div className="flex items-center justify-between text-xs text-slate-400/80">
-            <span className="hidden sm:inline tracking-wide">UNRELEASED VERSION</span>
+            <span className="hidden sm:inline tracking-wide">SECOND EDITION</span>
             <div className="ml-auto flex flex-col items-end">
               <span className="font-mono text-[11px] text-emerald-300/85">ACCOUNT SERVICE</span>
               <button
@@ -590,7 +591,7 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
             <div className="space-y-3">
               <div className="space-y-1">
                 <p className="text-[#f3df8a] text-[15px] sm:text-[16px] font-semibold">
-                  Welcome to The New Breaworlds!
+                  Welcome to Breaworlds 2 — Second Edition!
                 </p>
                 <p
                   className={`text-[14px] font-bold ${
@@ -608,16 +609,25 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
               {connStatus === 'offline' ? (
                 <div className="p-3.5 bg-[#450a0a]/85 border border-[#ef4444]/60 rounded-[3px] space-y-2.5">
                   <p className="text-sm font-semibold text-[#fecaca]">
-                    Oops... Please Connect Back to Your Internet to play very well.
+                    Oops... Please Connect Back to Your Internet to play online, or jump into Offline Sandbox mode!
                   </p>
-                  <button
-                    type="button"
-                    disabled={retrying}
-                    onClick={handleRetryConnection}
-                    className="w-full h-11 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 border-2 border-emerald-900 text-white text-sm font-bold cursor-pointer disabled:opacity-60"
-                  >
-                    {retrying ? 'Retrying Connection...' : 'Retry Connection'}
-                  </button>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onStartGame(authPlayer, authToken, 'WINTER')}
+                      className="flex-1 h-11 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 border-2 border-emerald-900 text-white text-sm font-bold cursor-pointer"
+                    >
+                      Play Offline Sandbox
+                    </button>
+                    <button
+                      type="button"
+                      disabled={retrying}
+                      onClick={handleRetryConnection}
+                      className="h-11 px-4 rounded-[3px] game-btn text-sm font-bold cursor-pointer disabled:opacity-60"
+                    >
+                      {retrying ? 'Retrying...' : 'Retry Online'}
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <div className="flex flex-col sm:flex-row gap-2.5">
@@ -638,13 +648,13 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
                 </div>
               )}
 
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+              <div className="flex flex-col gap-2 pt-0.5 min-w-0">
                 <p className="text-xs text-slate-300/90 font-sans">
                   WASD / Arrows / Touch Move · Space Jump · Tap / Click Act
                 </p>
-                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                   <a
-                    href="/api/download/exe"
+                    href={apiUrl('/api/download/exe')}
                     download="Breaworlds 2.exe"
                     onClick={() => setBannerStatus('Downloading Breaworlds 2.exe for PC (Windows)...')}
                     className="game-btn px-2.5 py-1 rounded-[3px] text-xs font-bold whitespace-nowrap inline-flex items-center"
@@ -655,12 +665,12 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
                     type="button"
                     onClick={async () => {
                       try {
-                        const r = await fetch('/api/download/status', { cache: 'no-store' });
+                        const r = await fetch(apiUrl('/api/download/status'), { cache: 'no-store' });
                         const d = await r.json().catch(() => ({}));
                         if (d?.apkAvailable) {
                           setBannerStatus('Downloading Breaworlds 2.apk for Android...');
                           const link = document.createElement('a');
-                          link.href = '/api/download/apk';
+                          link.href = apiUrl('/api/download/apk');
                           link.download = 'Breaworlds 2.apk';
                           document.body.appendChild(link);
                           link.click();
@@ -677,11 +687,11 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
                           return;
                         }
                       }
-                      setBannerStatus('Android app & signed APK project ready.');
+                      setBannerStatus('Android app install ready.');
                       setFeedback({
                         message: isIOS
-                          ? 'On mobile browser, tap Share -> Add to Home Screen to install Breaworlds 2, or build the signed Breaworlds 2.apk via GitHub Actions / android/build-apk.bat.'
-                          : 'Tap your browser menu -> "Install app / Add to Home screen" to install Breaworlds 2 on Android right now, or build the signed Breaworlds 2.apk via GitHub Actions ("Build Breaworlds 2 Android APK") / android/build-apk.bat.',
+                          ? 'On mobile browser, tap Share -> Add to Home Screen to install Breaworlds 2.'
+                          : 'Tap your browser menu -> "Install app / Add to Home screen" to install Breaworlds 2 on Android.',
                         type: 'info',
                       });
                     }}

@@ -75,9 +75,18 @@ export const ChatOverlay: React.FC<ChatOverlayProps> = ({
             const modSender = isCreatorMod(m.sender);
             const modTarget = isCreatorMod(m.target);
             if (m.kind === 'system') {
+              const parts = m.text.split(/\b(Bitdawn|Mailbox)\b/gi);
               return (
                 <div key={m.id} className="text-[#f3e6b3] pixel-shadow break-words">
-                  {m.text}
+                  {parts.map((part, idx) =>
+                    isCreatorMod(part) ? (
+                      <span key={idx} className="font-bold rainbow-name">
+                        {part}
+                      </span>
+                    ) : (
+                      <React.Fragment key={idx}>{part}</React.Fragment>
+                    ),
+                  )}
                 </div>
               );
             }
@@ -86,7 +95,7 @@ export const ChatOverlay: React.FC<ChatOverlayProps> = ({
                 <div key={m.id} className="text-amber-300 font-semibold pixel-shadow break-words">
                   [SB ·{' '}
                   <span className={modSender ? 'font-bold rainbow-name' : ''}>
-                    {modSender ? `[MOD] ${m.sender}` : m.sender}
+                    {m.sender}
                   </span>
                   {m.world ? ` @ ${m.world}` : ''}] {m.text}
                 </div>
@@ -97,11 +106,11 @@ export const ChatOverlay: React.FC<ChatOverlayProps> = ({
                 <div key={m.id} className="text-fuchsia-300 pixel-shadow break-words">
                   [Whisper{' '}
                   <span className={modSender ? 'font-bold rainbow-name' : ''}>
-                    {modSender ? `[MOD] ${m.sender}` : m.sender}
+                    {m.sender}
                   </span>{' '}
                   →{' '}
                   <span className={modTarget ? 'font-bold rainbow-name' : ''}>
-                    {modTarget ? `[MOD] ${m.target}` : m.target}
+                    {m.target}
                   </span>
                   ] {m.text}
                 </div>
@@ -112,7 +121,7 @@ export const ChatOverlay: React.FC<ChatOverlayProps> = ({
                 <div key={m.id} className="text-sky-300 italic pixel-shadow break-words">
                   *{' '}
                   <span className={modSender ? 'font-bold not-italic rainbow-name' : ''}>
-                    {modSender ? `[MOD] ${m.sender}` : m.sender}
+                    {m.sender}
                   </span>{' '}
                   {m.text}
                 </div>
@@ -121,7 +130,7 @@ export const ChatOverlay: React.FC<ChatOverlayProps> = ({
             return (
               <div key={m.id} className="text-slate-100 pixel-shadow break-words">
                 <span className={modSender ? 'font-bold rainbow-name' : 'font-bold text-[#93c5fd]'}>
-                  {modSender ? `[MOD] <${m.sender}>` : `<${m.sender}>`}
+                  {`<${m.sender}>`}
                 </span>{' '}
                 <span>{m.text}</span>
               </div>

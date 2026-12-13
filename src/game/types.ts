@@ -27,11 +27,18 @@ export interface AreaLockEntry {
   radius?: number;
 }
 
+export type VendingCurrency = 'world_lock' | 'titanium_lock';
+
 export interface VendingMachineData {
   owner: string;
   itemId: string | null;
   stock: number;
-  priceGems: number;
+  currency?: VendingCurrency;
+  priceLocks?: number;
+  earnedWorldLocks?: number;
+  earnedTitaniumLocks?: number;
+  /** Legacy fallback if an older machine record exists */
+  priceGems?: number;
 }
 
 export interface WorldData {

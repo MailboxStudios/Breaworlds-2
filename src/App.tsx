@@ -14,6 +14,8 @@ import { ChatOverlay } from './components/ChatOverlay';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { ITEMS, SHOP_PRODUCTS, SPLICING_RECIPES } from './game/items';
 import { gameAudio } from './game/audio';
+import { apiUrl } from './game/api';
+import { getOrCreateLocalWorld, listLocalWorlds, saveLocalWorld } from './game/localSandbox';
 import {
   ChatMessage,
   GamePhase,
@@ -21,6 +23,7 @@ import {
   OverheadBubble,
   PlayerProfile,
   RemotePlayerState,
+  VendingCurrency,
   WorldData,
   WorldSummary,
   WrenchTarget,
@@ -103,6 +106,7 @@ export default function App() {
   const [isOnline, setIsOnline] = useState<boolean>(
     typeof navigator !== 'undefined' ? navigator.onLine : true,
   );
+  const [offlineSandbox, setOfflineSandbox] = useState<boolean>(false);
   const [retryingOnline, setRetryingOnline] = useState<boolean>(false);
   const [toast, setToast] = useState<{ msg: string; tone: 'info' | 'warn' | 'good' } | null>(null);
 
@@ -115,7 +119,9 @@ export default function App() {
   const missedHeartbeatsRef = useRef<number>(0);
   const toastTimerRef = useRef<number | null>(null);
   const worldSaveTimerRef = useRef<number | null>(null);
+  const pendingWorldSaveRef = useRef<WorldData | null>(null);
   const profileSyncTimerRef = useRef<number | null>(null);
+  const pendingProfileSyncRef = useRef<PlayerProfile | null>(null);
 
   const showToast = useCallback((msg: string, tone: 'info' | 'warn' | 'good' = 'info') => {
     setToast({ msg, tone });
@@ -131,7 +137,7 @@ export default function App() {
     const ctrl = new AbortController();
     const timer = window.setTimeout(() => ctrl.abort(), 4500);
     try {
-      const res = await fetch('/api/health', { cache: 'no-store', signal: ctrl.signal });
+      const res = await fetch(apiUrl('/api/health'), { cache: 'no-store', signal: ctrl.signal });
       if (!res.ok) throw new Error('Offline');
       missedHeartbeatsRef.current = 0;
       setIsOnline(true);
@@ -146,7 +152,7 @@ export default function App() {
 
   useEffect(() => {
     if (!authToken) return;
-    fetch('/api/player', {
+    fetch(apiUrl('/api/player'), {
       headers: { Authorization: `Bearer ${authToken}` },
       cache: 'no-store',
     })
@@ -172,9 +178,10 @@ export default function App() {
     ]);
     setRetryingOnline(false);
     if (ok) {
+      setOfflineSandbox(false);
       showToast('Reconnected to Breaworlds 2!', 'good');
     } else {
-      showToast('Oops... Please Connect Back to Your Internet to play very well.', 'warn');
+      showToast('Oops... Please Connect Back to Your Internet to play online.', 'warn');
     }
   }, [showToast, verifyOnline]);
 
@@ -196,7 +203,7 @@ export default function App() {
       }
       const ctrl = new AbortController();
       const timer = window.setTimeout(() => ctrl.abort(), 4500);
-      fetch('/api/health', { cache: 'no-store', signal: ctrl.signal })
+      fetch(apiUrl('/api/health'), { cache: 'no-store', signal: ctrl.signal })
         .then((r) => {
           if (r.ok) {
             missedHeartbeatsRef.current = 0;
@@ -220,13 +227,82 @@ export default function App() {
     };
   }, [verifyOnline]);
 
+  const flushWorldSave = useCallback(async () => {
+    const pending = pendingWorldSaveRef.current;
+    if (!pending) return;
+    if (worldSaveTimerRef.current) {
+      window.clearTimeout(worldSaveTimerRef.current);
+      worldSaveTimerRef.current = null;
+    }
+    pendingWorldSaveRef.current = null;
+    if (offlineSandbox) {
+      saveLocalWorld(pending);
+      return;
+    }
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (authToken) headers.Authorization = `Bearer ${authToken}`;
+    try {
+      const res = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(pending.name)}`), {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({
+          clientId: clientIdRef.current,
+          tiles: pending.tiles,
+          bgTiles: pending.bgTiles,
+          trees: pending.trees,
+          owner: pending.owner,
+          worldLockPos: pending.worldLockPos,
+          worldLockId: pending.worldLockId,
+          worldAccess: pending.worldAccess,
+          smallLocks: pending.smallLocks,
+          theme: pending.theme,
+        }),
+      });
+      if (res.status === 403) {
+        showToast('Protected by an Invisible Lock!', 'warn');
+      }
+    } catch {
+      saveLocalWorld(pending);
+    }
+  }, [authToken, offlineSandbox, showToast]);
+
+  const flushProfileSync = useCallback(async () => {
+    const pending = pendingProfileSyncRef.current;
+    if (!pending || !authToken || offlineSandbox) {
+      pendingProfileSyncRef.current = null;
+      return;
+    }
+    if (profileSyncTimerRef.current) {
+      window.clearTimeout(profileSyncTimerRef.current);
+      profileSyncTimerRef.current = null;
+    }
+    pendingProfileSyncRef.current = null;
+    try {
+      await fetch(apiUrl('/api/player/sync'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          gems: pending.gems,
+          inventory: pending.inventory,
+          wearables: pending.wearables,
+          discoveredSplices: pending.discoveredSplices,
+        }),
+      });
+    } catch {
+      // ignore transient offline sync error
+    }
+  }, [authToken, offlineSandbox]);
+
   const loadWorldList = useCallback(async () => {
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      setIsOnline(false);
+    if (offlineSandbox || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      setWorldList(listLocalWorlds());
       return;
     }
     try {
-      const res = await fetch('/api/worlds', { cache: 'no-store' });
+      const res = await fetch(apiUrl('/api/worlds'), { cache: 'no-store' });
       if (!res.ok) throw new Error('Offline');
       const data = await res.json();
       if (Array.isArray(data.worlds)) {
@@ -235,43 +311,53 @@ export default function App() {
         setIsOnline(true);
       }
     } catch {
+      setWorldList(listLocalWorlds());
       setIsOnline(false);
-      showToast('Oops... Please Connect Back to Your Internet to play very well.', 'warn');
     }
-  }, [showToast]);
+  }, [offlineSandbox]);
 
   const enterWorld = useCallback(
     async (worldName: string) => {
-      if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        setIsOnline(false);
-        showToast('Oops... Please Connect Back to Your Internet to play very well.', 'warn');
-        return;
+      await flushWorldSave();
+      const onlineCheck = typeof navigator === 'undefined' || navigator.onLine;
+      if (onlineCheck && !offlineSandbox) {
+        try {
+          const res = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(worldName)}`), {
+            cache: 'no-store',
+          });
+          if (!res.ok) throw new Error('Could not load world');
+          const data = await res.json();
+          missedHeartbeatsRef.current = 0;
+          setIsOnline(true);
+          setOfflineSandbox(false);
+          setWorld(data.world);
+          setRemotePlayers(
+            Array.isArray(data.players)
+              ? data.players.filter((p: RemotePlayerState) => p.id !== clientIdRef.current)
+              : [],
+          );
+          setActiveModal('none');
+          setPhase('PLAYING');
+          gameAudio.playPortal();
+          showToast(`Entered world ${data.world.name}`, 'info');
+          loadWorldList();
+          return;
+        } catch {
+          // Fall through seamlessly into Offline Sandbox mode
+        }
       }
-      try {
-        const res = await fetch(`/api/worlds/${encodeURIComponent(worldName)}`, {
-          cache: 'no-store',
-        });
-        if (!res.ok) throw new Error('Could not load world');
-        const data = await res.json();
-        missedHeartbeatsRef.current = 0;
-        setIsOnline(true);
-        setWorld(data.world);
-        setRemotePlayers(
-          Array.isArray(data.players)
-            ? data.players.filter((p: RemotePlayerState) => p.id !== clientIdRef.current)
-            : [],
-        );
-        setActiveModal('none');
-        setPhase('PLAYING');
-        gameAudio.playPortal();
-        showToast(`Entered world ${data.world.name}`, 'info');
-        loadWorldList();
-      } catch {
-        setIsOnline(false);
-        showToast('Oops... Please Connect Back to Your Internet to play very well.', 'warn');
-      }
+
+      const localWorld = getOrCreateLocalWorld(worldName);
+      setOfflineSandbox(true);
+      setRemotePlayers([]);
+      setWorld(localWorld);
+      setWorldList(listLocalWorlds());
+      setActiveModal('none');
+      setPhase('PLAYING');
+      gameAudio.playPortal();
+      showToast(`Entered ${localWorld.name} (Offline Sandbox)`, 'info');
     },
-    [loadWorldList, showToast],
+    [flushWorldSave, loadWorldList, offlineSandbox, showToast],
   );
 
   const handleStartFromPortal = useCallback(
@@ -285,13 +371,14 @@ export default function App() {
           // ignore
         }
       }
+      setOfflineSandbox(false);
       enterWorld(startWorld);
     },
     [enterWorld],
   );
 
   const handleUpdateProfile = useCallback(
-    (updater: (prev: PlayerProfile) => PlayerProfile) => {
+    (updater: (prev: PlayerProfile) => PlayerProfile, skipServerSync = false) => {
       setPlayer((prev) => {
         const next = updater(prev);
         try {
@@ -304,28 +391,32 @@ export default function App() {
           // ignore
         }
 
-        if (authToken) {
+        if (authToken && !offlineSandbox && !skipServerSync) {
+          pendingProfileSyncRef.current = next;
           if (profileSyncTimerRef.current) window.clearTimeout(profileSyncTimerRef.current);
           profileSyncTimerRef.current = window.setTimeout(() => {
-            fetch('/api/player/sync', {
+            const toSync = pendingProfileSyncRef.current;
+            pendingProfileSyncRef.current = null;
+            if (!toSync) return;
+            fetch(apiUrl('/api/player/sync'), {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
                 Authorization: `Bearer ${authToken}`,
               },
               body: JSON.stringify({
-                gems: next.gems,
-                inventory: next.inventory,
-                wearables: next.wearables,
-                discoveredSplices: next.discoveredSplices,
+                gems: toSync.gems,
+                inventory: toSync.inventory,
+                wearables: toSync.wearables,
+                discoveredSplices: toSync.discoveredSplices,
               }),
             }).catch(() => {});
-          }, 500);
+          }, 350);
         }
         return next;
       });
     },
-    [authToken],
+    [authToken, offlineSandbox],
   );
 
   const appendSystemChat = useCallback((text: string) => {
@@ -349,7 +440,7 @@ export default function App() {
   }, [superBanner]);
 
   useEffect(() => {
-    if (phase === 'TITLE_MENU' || !world?.name || !isOnline) {
+    if (phase === 'TITLE_MENU' || !world?.name || !isOnline || offlineSandbox) {
       if (phase === 'TITLE_MENU') {
         setRemotePlayers([]);
         setChatMessages([]);
@@ -358,7 +449,9 @@ export default function App() {
       return;
     }
     const worldName = world.name;
-    const streamUrl = `/api/worlds/${encodeURIComponent(worldName)}/stream?clientId=${encodeURIComponent(clientIdRef.current)}&username=${encodeURIComponent(player.username)}`;
+    const streamUrl = apiUrl(
+      `/api/worlds/${encodeURIComponent(worldName)}/stream?clientId=${encodeURIComponent(clientIdRef.current)}&username=${encodeURIComponent(player.username)}`,
+    );
     const es = new EventSource(streamUrl);
 
     es.addEventListener('players', (ev) => {
@@ -521,8 +614,8 @@ export default function App() {
 
   const handlePositionBroadcast = useCallback(
     (x: number, y: number, facing: 1 | -1) => {
-      if (!world?.name || !isOnline) return;
-      fetch(`/api/worlds/${encodeURIComponent(world.name)}/presence`, {
+      if (!world?.name || !isOnline || offlineSandbox) return;
+      fetch(apiUrl(`/api/worlds/${encodeURIComponent(world.name)}/presence`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -537,30 +630,36 @@ export default function App() {
         // Presence updates are best-effort; heartbeat manages offline state
       });
     },
-    [world?.name, isOnline, player.username, player.wearables],
+    [world?.name, isOnline, offlineSandbox, player.username, player.wearables],
   );
 
   const handleWorldMutated = useCallback(
     (mutated: WorldData) => {
       setWorld(mutated);
+      saveLocalWorld(mutated);
+      if (offlineSandbox) return;
+      pendingWorldSaveRef.current = mutated;
       if (worldSaveTimerRef.current) window.clearTimeout(worldSaveTimerRef.current);
       worldSaveTimerRef.current = window.setTimeout(() => {
+        const toSave = pendingWorldSaveRef.current;
+        pendingWorldSaveRef.current = null;
+        if (!toSave) return;
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
         if (authToken) headers.Authorization = `Bearer ${authToken}`;
-        fetch(`/api/worlds/${encodeURIComponent(mutated.name)}`, {
+        fetch(apiUrl(`/api/worlds/${encodeURIComponent(toSave.name)}`), {
           method: 'PUT',
           headers,
           body: JSON.stringify({
             clientId: clientIdRef.current,
-            tiles: mutated.tiles,
-            bgTiles: mutated.bgTiles,
-            trees: mutated.trees,
-            owner: mutated.owner,
-            worldLockPos: mutated.worldLockPos,
-            worldLockId: mutated.worldLockId,
-            worldAccess: mutated.worldAccess,
-            smallLocks: mutated.smallLocks,
-            theme: mutated.theme,
+            tiles: toSave.tiles,
+            bgTiles: toSave.bgTiles,
+            trees: toSave.trees,
+            owner: toSave.owner,
+            worldLockPos: toSave.worldLockPos,
+            worldLockId: toSave.worldLockId,
+            worldAccess: toSave.worldAccess,
+            smallLocks: toSave.smallLocks,
+            theme: toSave.theme,
           }),
         })
           .then((res) => {
@@ -573,9 +672,9 @@ export default function App() {
           .catch(() => {
             setIsOnline(false);
           });
-      }, 450);
+      }, 280);
     },
-    [authToken, showToast],
+    [authToken, offlineSandbox, showToast],
   );
 
   const handleHealthChange = useCallback(
@@ -686,7 +785,7 @@ export default function App() {
         const aheadBlocked = Boolean(aheadTileId && aheadTileId !== 'air' && ITEMS[aheadTileId]?.solid);
         const dropX = aheadBlocked ? pos.x + 12 : aheadX;
         const dropY = aheadBlocked ? pos.y + 18 : aheadY;
-        const res = await fetch(`/api/worlds/${encodeURIComponent(world.name)}/drop`, {
+        const res = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(world.name)}/drop`), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -721,9 +820,9 @@ export default function App() {
 
   const handlePickupWorldDrop = useCallback(
     async (dropId: string) => {
-      if (!world?.name) return;
+      if (!world?.name || offlineSandbox) return;
       try {
-        const res = await fetch(`/api/worlds/${encodeURIComponent(world.name)}/pickup`, {
+        const res = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(world.name)}/pickup`), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -752,7 +851,7 @@ export default function App() {
         // ignore transient errors
       }
     },
-    [handleUpdateProfile, showToast, world?.name],
+    [handleUpdateProfile, offlineSandbox, showToast, world?.name],
   );
 
   const handleUpdateWorldSettings = useCallback(
@@ -771,13 +870,21 @@ export default function App() {
     async (
       tx: number,
       ty: number,
-      payload: { action: 'stock' | 'withdraw'; itemId?: string; addStock?: number; priceGems?: number },
+      payload: {
+        action: 'stock' | 'withdraw' | 'collect';
+        itemId?: string;
+        addStock?: number;
+        currency?: VendingCurrency;
+        priceLocks?: number;
+      },
     ) => {
       if (!world) return;
+      await flushWorldSave();
+      await flushProfileSync();
       try {
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
         if (authToken) headers.Authorization = `Bearer ${authToken}`;
-        const res = await fetch(`/api/worlds/${encodeURIComponent(world.name)}/vending/configure`, {
+        const res = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(world.name)}/vending/configure`), {
           method: 'POST',
           headers,
           body: JSON.stringify({
@@ -794,15 +901,21 @@ export default function App() {
         }
         if (data.world) setWorld(data.world);
         if (data.player) {
-          handleUpdateProfile(() => data.player);
-        } else if (payload.action === 'withdraw' && data.returnedItemId && data.returnedCount) {
-          handleUpdateProfile((prev) => ({
-            ...prev,
-            inventory: {
-              ...prev.inventory,
-              [data.returnedItemId]: (prev.inventory[data.returnedItemId] || 0) + data.returnedCount,
-            },
-          }));
+          handleUpdateProfile(() => data.player, true);
+        } else if (payload.action === 'collect' || payload.action === 'withdraw') {
+          handleUpdateProfile((prev) => {
+            const nextInv = { ...prev.inventory };
+            if (data.returnedItemId && data.returnedCount) {
+              nextInv[data.returnedItemId] = (nextInv[data.returnedItemId] || 0) + data.returnedCount;
+            }
+            if (data.collectedWorldLocks) {
+              nextInv.world_lock = (nextInv.world_lock || 0) + data.collectedWorldLocks;
+            }
+            if (data.collectedTitaniumLocks) {
+              nextInv.titanium_lock = (nextInv.titanium_lock || 0) + data.collectedTitaniumLocks;
+            }
+            return { ...prev, inventory: nextInv };
+          });
         } else if (payload.action === 'stock' && payload.itemId && (payload.addStock || 0) > 0) {
           const itemId = payload.itemId;
           const addQty = payload.addStock || 0;
@@ -816,14 +929,18 @@ export default function App() {
         }
         gameAudio.playPlace();
         showToast(
-          payload.action === 'withdraw' ? 'Withdrew vending stock!' : 'Updated vending stock!',
+          payload.action === 'collect'
+            ? 'Collected earned locks!'
+            : payload.action === 'withdraw'
+            ? 'Withdrew vending stock & locks!'
+            : 'Updated vending stock!',
           'good',
         );
       } catch {
         showToast('Could not reach vending server.', 'warn');
       }
     },
-    [authToken, handleUpdateProfile, player.username, showToast, world],
+    [authToken, flushProfileSync, flushWorldSave, handleUpdateProfile, player.username, showToast, world],
   );
 
   const handleBuyVending = useCallback(
@@ -834,15 +951,21 @@ export default function App() {
         showToast('Not enough stock in this vending machine.', 'warn');
         return;
       }
-      const totalCost = vend.priceGems * qty;
-      if (player.gems < totalCost) {
-        showToast(`Need ${totalCost} Gems!`, 'warn');
+      const currency: VendingCurrency = vend.currency === 'titanium_lock' ? 'titanium_lock' : 'world_lock';
+      const lockLabel = currency === 'titanium_lock' ? 'Titanium Lock' : 'World Lock';
+      const unitPrice = Math.max(1, Math.floor(vend.priceLocks ?? 1));
+      const totalCost = unitPrice * qty;
+      const ownedLocks = player.inventory[currency] || 0;
+      if (ownedLocks < totalCost) {
+        showToast(`Need ${totalCost} ${lockLabel}${totalCost === 1 ? '' : 's'}!`, 'warn');
         return;
       }
+      await flushWorldSave();
+      await flushProfileSync();
       try {
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
         if (authToken) headers.Authorization = `Bearer ${authToken}`;
-        const res = await fetch(`/api/worlds/${encodeURIComponent(world.name)}/vending/buy`, {
+        const res = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(world.name)}/vending/buy`), {
           method: 'POST',
           headers,
           body: JSON.stringify({
@@ -859,13 +982,16 @@ export default function App() {
         }
         if (data.world) setWorld(data.world);
         if (data.player) {
-          handleUpdateProfile(() => data.player);
+          handleUpdateProfile(() => data.player, true);
         } else {
+          const isSelfBuy = vend.owner.toLowerCase() === player.username.toLowerCase();
           handleUpdateProfile((prev) => ({
             ...prev,
-            gems: Math.max(0, prev.gems - (data.totalCost || totalCost)),
             inventory: {
               ...prev.inventory,
+              [currency]: isSelfBuy
+                ? prev.inventory[currency] || 0
+                : Math.max(0, (prev.inventory[currency] || 0) - (data.totalCost || totalCost)),
               [data.itemId]: (prev.inventory[data.itemId] || 0) + (data.qty || qty),
             },
           }));
@@ -876,17 +1002,29 @@ export default function App() {
         showToast('Could not complete vending purchase.', 'warn');
       }
     },
-    [authToken, handleUpdateProfile, player.gems, player.username, showToast, world],
+    [authToken, flushProfileSync, flushWorldSave, handleUpdateProfile, player.inventory, player.username, showToast, world],
   );
 
   const handleSaveSign = useCallback(
     async (tx: number, ty: number, text: string) => {
       if (!world) return;
+      if (offlineSandbox) {
+        handleUpdateWorldSettings((prev) => ({
+          ...prev,
+          signs: { ...(prev.signs || {}), [`${tx},${ty}`]: text },
+        }));
+        gameAudio.playPlace();
+        showToast('Updated sign text!', 'good');
+        return;
+      }
+      await flushWorldSave();
       try {
-        const res = await fetch(`/api/worlds/${encodeURIComponent(world.name)}/sign`, {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (authToken) headers.Authorization = `Bearer ${authToken}`;
+        const res = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(world.name)}/sign`), {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ tx, ty, text }),
+          headers,
+          body: JSON.stringify({ username: player.username, tx, ty, text }),
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
@@ -900,7 +1038,7 @@ export default function App() {
         showToast('Could not save sign text right now.', 'warn');
       }
     },
-    [showToast, world],
+    [authToken, flushWorldSave, handleUpdateWorldSettings, offlineSandbox, player.username, showToast, world],
   );
 
   const handleChatInput = useCallback(
@@ -923,7 +1061,7 @@ export default function App() {
 
         if (cmd === 'help' || cmd === '?') {
           const baseCmds =
-            '/warp <world>, /who, /kick <name>, /msg <name> <text>, /r <text>, /me <action>, /sb <text>, /dance, /wave, /cheer, /laugh, /cry, /afk, /love, /drop [qty], /trash [qty], /gems, /spawn, /clear';
+            '/warp <world>, /who, /staff, /kick <name>, /msg <name> <text>, /r <text>, /me <action>, /sb <text>, /dance, /wave, /cheer, /laugh, /cry, /afk, /love, /drop [qty], /trash [qty], /gems, /spawn, /clear';
           const modCmds = isMod
             ? ' | Mod: /find <item> [qty], /ban <name> [reason], /unban <name>, /mute <name> [mins], /unmute <name>, /kill <name>'
             : '';
@@ -941,6 +1079,45 @@ export default function App() {
         if (cmd === 'who' || cmd === 'online') {
           const names = [player.username, ...remotePlayers.map((r) => r.username)];
           appendSystemChat(`Players in ${world.name} (${names.length}): ${names.join(', ')}`);
+          return;
+        }
+        if (cmd === 'staff' || cmd === 'mods') {
+          try {
+            const res = await fetch(apiUrl('/api/staff'), { cache: 'no-store' });
+            const data = await res.json().catch(() => ({}));
+            const serverStaff: Array<{ username: string; world: string }> = Array.isArray(data?.staff)
+              ? data.staff
+              : [];
+            const merged = new Map<string, { username: string; world: string }>();
+            for (const entry of serverStaff) {
+              if (entry?.username) {
+                merged.set(entry.username.toLowerCase(), entry);
+              }
+            }
+            if (isMod && !merged.has(player.username.toLowerCase())) {
+              merged.set(player.username.toLowerCase(), {
+                username: player.username,
+                world: world.name,
+              });
+            }
+            for (const rp of remotePlayers) {
+              if (isCreatorMod(rp.username) && !merged.has(rp.username.toLowerCase())) {
+                merged.set(rp.username.toLowerCase(), {
+                  username: rp.username,
+                  world: world.name,
+                });
+              }
+            }
+            const staffList = Array.from(merged.values());
+            if (staffList.length === 0) {
+              appendSystemChat('Staff Online (0): No mods are online right now.');
+            } else {
+              const formatted = staffList.map((s) => `${s.username} (@${s.world})`).join(', ');
+              appendSystemChat(`Staff Online (${staffList.length}): ${formatted}`);
+            }
+          } catch {
+            appendSystemChat('Could not check online staff right now.');
+          }
           return;
         }
         if (cmd === 'spawn' || cmd === 'respawn') {
@@ -979,7 +1156,7 @@ export default function App() {
             return;
           }
           try {
-            const res = await fetch(`/api/worlds/${encodeURIComponent(world.name)}/kick`, {
+            const res = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(world.name)}/kick`), {
               method: 'POST',
               headers: authHeaders,
               body: JSON.stringify({
@@ -1028,7 +1205,8 @@ export default function App() {
           }
           const top = matches[0];
           try {
-            const res = await fetch('/api/mod/find', {
+            await flushProfileSync();
+            const res = await fetch(apiUrl('/api/mod/find'), {
               method: 'POST',
               headers: authHeaders,
               body: JSON.stringify({ itemId: top.id, count: qty }),
@@ -1039,7 +1217,7 @@ export default function App() {
               return;
             }
             if (data.player) {
-              handleUpdateProfile(() => data.player);
+              handleUpdateProfile(() => data.player, true);
             }
             if (top.category !== 'wearable') {
               setSelectedItemId(top.id);
@@ -1050,7 +1228,7 @@ export default function App() {
               .map((m) => m.name)
               .join(', ');
             appendSystemChat(
-              `[MOD /find] Granted ${qty}x ${top.name}!${also ? ` Other matches: ${also}` : ''}`,
+              `[${player.username} /find] Granted ${qty}x ${top.name}!${also ? ` Other matches: ${also}` : ''}`,
             );
             showToast(`Found ${qty}x ${top.name}!`, 'good');
           } catch {
@@ -1078,7 +1256,7 @@ export default function App() {
             return;
           }
           try {
-            const res = await fetch('/api/mod/command', {
+            const res = await fetch(apiUrl('/api/mod/command'), {
               method: 'POST',
               headers: authHeaders,
               body: JSON.stringify({
@@ -1117,7 +1295,7 @@ export default function App() {
             appendSystemChat('Usage: /me <action>');
             return;
           }
-          const res = await fetch(`/api/worlds/${encodeURIComponent(world.name)}/chat`, {
+          const res = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(world.name)}/chat`), {
             method: 'POST',
             headers: authHeaders,
             body: JSON.stringify({
@@ -1158,7 +1336,7 @@ export default function App() {
             return;
           }
           try {
-            const res = await fetch(`/api/worlds/${encodeURIComponent(world.name)}/chat`, {
+            const res = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(world.name)}/chat`), {
               method: 'POST',
               headers: authHeaders,
               body: JSON.stringify({
@@ -1192,7 +1370,7 @@ export default function App() {
             return;
           }
           try {
-            const res = await fetch(`/api/worlds/${encodeURIComponent(world.name)}/chat`, {
+            const res = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(world.name)}/chat`), {
               method: 'POST',
               headers: authHeaders,
               body: JSON.stringify({
@@ -1221,8 +1399,21 @@ export default function App() {
       }
 
       // Regular world chat message
+      if (offlineSandbox) {
+        setChatMessages((prev) => [
+          ...prev.slice(-60),
+          {
+            id: `local_${Date.now()}`,
+            sender: player.username,
+            text: trimmed,
+            kind: 'chat',
+            timestamp: Date.now(),
+          },
+        ]);
+        return;
+      }
       try {
-        const res = await fetch(`/api/worlds/${encodeURIComponent(world.name)}/chat`, {
+        const res = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(world.name)}/chat`), {
           method: 'POST',
           headers: authHeaders,
           body: JSON.stringify({
@@ -1244,10 +1435,12 @@ export default function App() {
       appendSystemChat,
       authToken,
       enterWorld,
+      flushProfileSync,
       handleDropOrTrash,
       handleRespawn,
       handleUpdateProfile,
       lastWhisperSender,
+      offlineSandbox,
       player.gems,
       player.inventory,
       player.username,
@@ -1362,7 +1555,7 @@ export default function App() {
     activeModal !== 'none' ||
     wrenchTarget !== null ||
     itemAction !== null ||
-    !isOnline;
+    (!isOnline && !offlineSandbox);
 
   const canDropOrTrashSelected =
     selectedItemId !== 'fist' &&
@@ -1663,6 +1856,7 @@ export default function App() {
 
       {wrenchTarget && (
         <WrenchModal
+          key={`${wrenchTarget.kind}_${'tx' in wrenchTarget ? `${wrenchTarget.tx}_${wrenchTarget.ty}` : wrenchTarget.username}`}
           target={wrenchTarget}
           world={world}
           player={player}
@@ -1678,6 +1872,7 @@ export default function App() {
 
       {itemAction && (
         <ItemActionModal
+          key={`${itemAction.mode}_${itemAction.itemId}`}
           mode={itemAction.mode}
           itemId={itemAction.itemId}
           ownedCount={player.inventory[itemAction.itemId] || 0}
@@ -1731,12 +1926,12 @@ export default function App() {
           </div>
         </div>
       )}
-      {!isOnline && (
+      {!isOnline && !offlineSandbox && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
           <div className="game-panel w-full max-w-md p-6 text-center space-y-4">
             <h2 className="text-2xl sm:text-3xl font-bold text-rose-400">Connection Lost</h2>
             <p className="text-base font-semibold text-[#fecaca]">
-              Oops... Please Connect Back to Your Internet to play very well.
+              Oops... Please Connect Back to Your Internet to play online, or switch to Offline Sandbox!
             </p>
             <div className="flex flex-col gap-2.5">
               <button
@@ -1746,6 +1941,17 @@ export default function App() {
                 className="w-full h-11 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 border-2 border-emerald-900 font-bold text-white cursor-pointer disabled:opacity-60"
               >
                 {retryingOnline ? 'Retrying Connection...' : 'Retry Connection'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (world) saveLocalWorld(world);
+                  setOfflineSandbox(true);
+                  showToast('Switched to Offline Sandbox mode.', 'info');
+                }}
+                className="game-btn w-full h-10 rounded-[3px] font-bold cursor-pointer"
+              >
+                Continue in Offline Sandbox
               </button>
               <button
                 type="button"

@@ -30,7 +30,7 @@ if exist "Breaworlds 2.exe" (
   start "" "Breaworlds 2.exe"
 ) else (
   echo Launching Breaworlds 2...
-  start "" "https://breaworlds.ai.studio"
+  start "" "https://ais-pre-5ii74it4uyumlwco4ilz67-1032899516452.europe-west2.run.app"
 )
 
 if exist "package.json" (

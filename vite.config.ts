@@ -6,40 +6,43 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const basePath = process.env.VITE_BASE_PATH?.trim() || './';
+  const manifestScope = basePath.startsWith('/') ? basePath : './';
+
   return {
-    base: './',
+    base: basePath,
     plugins: [
       react(),
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'icon.svg'],
+        includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'assets/aistudio/unnamed_f44f6188.png'],
         manifest: {
-          id: '/',
+          id: manifestScope,
           name: 'Breaworlds 2',
           short_name: 'Breaworlds2',
-          description: '2D sandbox world-building game by Bitdawn Studios for PC and Android.',
+          description: 'Second Edition of Breaworlds — 2D sandbox world-building game by Bitdawn Studios for PC and Android.',
           theme_color: '#141926',
           background_color: '#141926',
           display: 'standalone',
           orientation: 'any',
-          start_url: '/',
-          scope: '/',
+          start_url: manifestScope,
+          scope: manifestScope,
           icons: [
             {
-              src: '/pwa-192x192.png',
+              src: 'pwa-192x192.png',
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-512x512.png',
+              src: 'pwa-512x512.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-maskable-512x512.png',
+              src: 'pwa-maskable-512x512.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',

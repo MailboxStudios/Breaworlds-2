@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { ITEMS, SHOP_PRODUCTS, SPLICING_RECIPES, ShopCategory } from '../game/items';
-import { isCreatorMod, PlayerProfile, WorldData, WorldSummary, WrenchTarget } from '../game/types';
+import { isCreatorMod, PlayerProfile, VendingCurrency, WorldData, WorldSummary, WrenchTarget } from '../game/types';
 import worldLockImg from '../assets/images/breaworlds_world_lock_1796833436392.jpg';
 
 interface WorldModalProps {
@@ -388,7 +388,13 @@ interface WrenchModalProps {
   onConfigureVending: (
     tx: number,
     ty: number,
-    payload: { action: 'stock' | 'withdraw'; itemId?: string; addStock?: number; priceGems?: number },
+    payload: {
+      action: 'stock' | 'withdraw' | 'collect';
+      itemId?: string;
+      addStock?: number;
+      currency?: VendingCurrency;
+      priceLocks?: number;
+    },
   ) => void;
   onBuyVending: (tx: number, ty: number, qty: number) => void;
   onSaveSign: (tx: number, ty: number, text: string) => void;
@@ -409,6 +415,8 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
 }) => {
   const currentUsername = player.username;
   const currentGems = player.gems;
+  const ownedWorldLocks = player.inventory.world_lock || 0;
+  const ownedTitaniumLocks = player.inventory.titanium_lock || 0;
   const isViewerMod =
     currentUsername.toLowerCase() === 'mailbox' || currentUsername.toLowerCase() === 'bitdawn';
   const [accessInput, setAccessInput] = useState('');
@@ -427,7 +435,10 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
     existingVend?.itemId || sellableItems[0]?.[0] || '',
   );
   const [vendAddStock, setVendAddStock] = useState<number>(1);
-  const [vendPrice, setVendPrice] = useState<number>(existingVend?.priceGems || 10);
+  const [vendCurrency, setVendCurrency] = useState<VendingCurrency>(
+    existingVend?.currency === 'titanium_lock' ? 'titanium_lock' : 'world_lock',
+  );
+  const [vendPrice, setVendPrice] = useState<number>(Math.max(1, existingVend?.priceLocks ?? 1));
   const [signDraft, setSignDraft] = useState<string>(target.kind === 'sign' ? target.text : '');
 
   if (target.kind === 'player') {
@@ -443,11 +454,13 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
           <div className="flex items-center justify-between">
             <div>
               <h2 className={isFounder ? 'text-2xl font-bold rainbow-name' : 'text-2xl font-bold text-white'}>
-                {isFounder ? `[MOD] ${target.username}` : target.username}
+                {target.username}
               </h2>
               <p className="text-xs text-[#f3e6b3] font-sans">
-                {isFounder ? 'Creator · Studio Mod' : 'Breaworlds Builder'} ·{' '}
-                {world.owner === target.username && (!world.invisibleLock || target.isSelf || isViewerMod)
+                {isFounder ? 'Creator · Studio Mod' : 'Breaworlds 2 Builder'} ·{' '}
+                {world.owner &&
+                world.owner.toLowerCase() === target.username.toLowerCase() &&
+                (!world.invisibleLock || target.isSelf || isViewerMod)
                   ? `Owner of ${world.name}`
                   : `Visiting ${world.name}`}
               </p>
@@ -557,10 +570,20 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
   ) {
     const vend = world.vendingMachines?.[`${target.tx},${target.ty}`];
     const owner = vend?.owner || target.owner;
-    const isOwner = owner === currentUsername || isViewerMod;
+    const isVendOwnerMod = owner.toLowerCase() === 'mailbox' || owner.toLowerCase() === 'bitdawn';
+    const isOwner = owner.toLowerCase() === currentUsername.toLowerCase() || isViewerMod;
     const stockItem = vend?.itemId ? ITEMS[vend.itemId] : null;
     const activeItemChoice = vend?.itemId && vend.stock > 0 ? vend.itemId : vendItemId;
     const ownedOfChoice = activeItemChoice ? player.inventory[activeItemChoice] || 0 : 0;
+    const activeCurrency: VendingCurrency =
+      vend?.currency === 'titanium_lock' ? 'titanium_lock' : 'world_lock';
+    const currencyName = activeCurrency === 'titanium_lock' ? 'Titanium Lock' : 'World Lock';
+    const currencyShort = activeCurrency === 'titanium_lock' ? 'TL' : 'WL';
+    const unitPrice = Math.max(1, Math.floor(vend?.priceLocks ?? 1));
+    const buyerCurrencyOwned = activeCurrency === 'titanium_lock' ? ownedTitaniumLocks : ownedWorldLocks;
+    const totalBuyCost = unitPrice * buyQty;
+    const earnedWL = Math.max(0, Math.floor(vend?.earnedWorldLocks || 0));
+    const earnedTL = Math.max(0, Math.floor(vend?.earnedTitaniumLocks || 0));
 
     return (
       <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/65 p-4">
@@ -570,7 +593,12 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
               <h2 className="text-2xl font-bold text-white">
                 {target.kind === 'small_lock' ? 'Vending Lock Shop' : 'Vending Machine'}
               </h2>
-              <p className="text-xs text-[#f3e6b3] font-sans">Owner: {owner}</p>
+              <p className="text-xs text-[#f3e6b3] font-sans">
+                Owner:{' '}
+                <span className={isVendOwnerMod ? 'rainbow-name font-bold' : 'font-semibold'}>
+                  {owner}
+                </span>
+              </p>
             </div>
             <div className="flex items-center gap-1.5">
               {target.kind === 'small_lock' && (
@@ -605,8 +633,14 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
             </div>
             <div className="flex justify-between">
               <span className="text-slate-400">Price Each</span>
-              <span className="text-emerald-300 font-mono font-bold tabular-nums">
-                {vend?.priceGems || 0} Gems
+              <span className={activeCurrency === 'titanium_lock' ? 'text-cyan-300 font-mono font-bold tabular-nums' : 'text-amber-300 font-mono font-bold tabular-nums'}>
+                {vend?.itemId ? `${unitPrice} ${currencyName}${unitPrice === 1 ? '' : 's'}` : 'Not Set'}
+              </span>
+            </div>
+            <div className="flex justify-between pt-1 border-t border-[#282a34] text-xs">
+              <span className="text-slate-400">Your Locks</span>
+              <span className="text-slate-200 font-mono font-bold">
+                {ownedWorldLocks} WL · {ownedTitaniumLocks} TL
               </span>
             </div>
           </div>
@@ -623,18 +657,31 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
               />
               <button
                 type="button"
-                disabled={currentGems < vend!.priceGems * buyQty}
+                disabled={buyerCurrencyOwned < totalBuyCost}
                 onClick={() => onBuyVending(target.tx, target.ty, buyQty)}
                 className="flex-1 h-10 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 border-2 border-emerald-900 font-bold text-white text-sm cursor-pointer disabled:opacity-50"
               >
-                Buy {buyQty} · {(vend!.priceGems * buyQty).toLocaleString()} Gems
+                Buy {buyQty} · {totalBuyCost} {currencyShort}
               </button>
             </div>
           )}
 
           {isOwner && (
             <div className="pt-3 border-t border-[#282a34] space-y-2.5">
-              <p className="text-xs font-sans text-slate-300 font-semibold">Owner Stocking</p>
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-sans text-slate-300 font-semibold">Owner Stocking (Lock Trade)</p>
+                {(earnedWL > 0 || earnedTL > 0) && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onConfigureVending(target.tx, target.ty, { action: 'collect' })
+                    }
+                    className="px-2.5 py-1 rounded-[3px] bg-cyan-700 hover:bg-cyan-600 border border-cyan-950 text-[11px] font-bold text-white cursor-pointer"
+                  >
+                    Collect {earnedWL > 0 ? `${earnedWL} WL` : ''}{earnedWL > 0 && earnedTL > 0 ? ' + ' : ''}{earnedTL > 0 ? `${earnedTL} TL` : ''}
+                  </button>
+                )}
+              </div>
               {!(vend?.itemId && vend.stock > 0) && (
                 <select
                   value={activeItemChoice}
@@ -652,10 +699,10 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
                   )}
                 </select>
               )}
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-3 gap-2">
                 <div>
                   <label className="text-[11px] text-slate-400 font-sans block mb-1">
-                    Add Qty (Own {ownedOfChoice})
+                    Add Qty ({ownedOfChoice})
                   </label>
                   <input
                     type="number"
@@ -663,20 +710,35 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
                     max={ownedOfChoice}
                     value={vendAddStock}
                     onChange={(e) => setVendAddStock(Math.max(0, Number(e.target.value) || 0))}
-                    className="game-input w-full h-9 px-2.5 text-sm font-mono rounded-[3px]"
+                    className="game-input w-full h-9 px-2 text-sm font-mono rounded-[3px]"
                   />
                 </div>
                 <div>
                   <label className="text-[11px] text-slate-400 font-sans block mb-1">
-                    Price (Gems)
+                    Currency
+                  </label>
+                  <select
+                    value={vendCurrency}
+                    onChange={(e) =>
+                      setVendCurrency(e.target.value === 'titanium_lock' ? 'titanium_lock' : 'world_lock')
+                    }
+                    className="game-input w-full h-9 px-2 text-xs font-semibold rounded-[3px]"
+                  >
+                    <option value="world_lock">World Lock</option>
+                    <option value="titanium_lock">Titanium Lock</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="text-[11px] text-slate-400 font-sans block mb-1">
+                    Price ({vendCurrency === 'titanium_lock' ? 'TL' : 'WL'})
                   </label>
                   <input
                     type="number"
                     min={1}
-                    max={100000}
+                    max={999}
                     value={vendPrice}
-                    onChange={(e) => setVendPrice(Math.max(1, Number(e.target.value) || 1))}
-                    className="game-input w-full h-9 px-2.5 text-sm font-mono rounded-[3px]"
+                    onChange={(e) => setVendPrice(Math.max(1, Math.min(999, Number(e.target.value) || 1)))}
+                    className="game-input w-full h-9 px-2 text-sm font-mono rounded-[3px]"
                   />
                 </div>
               </div>
@@ -689,14 +751,15 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
                       action: 'stock',
                       itemId: activeItemChoice,
                       addStock: Math.min(ownedOfChoice, vendAddStock),
-                      priceGems: vendPrice,
+                      currency: vendCurrency,
+                      priceLocks: vendPrice,
                     })
                   }
                   className="game-btn flex-1 h-9 rounded-[3px] text-xs font-bold cursor-pointer disabled:opacity-50"
                 >
                   Save &amp; Stock
                 </button>
-                {vend && vend.stock > 0 && (
+                {vend && (vend.stock > 0 || earnedWL > 0 || earnedTL > 0) && (
                   <button
                     type="button"
                     onClick={() =>
@@ -716,7 +779,12 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
   }
 
   if (target.kind === 'sign') {
-    const canEditSign = !world.owner || world.owner === currentUsername || (world.worldAccess || []).includes(currentUsername);
+    const lowUser = currentUsername.toLowerCase();
+    const canEditSign =
+      !world.owner ||
+      world.owner.toLowerCase() === lowUser ||
+      isViewerMod ||
+      (world.worldAccess || []).some((n) => n.toLowerCase() === lowUser);
     return (
       <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/65 p-4">
         <div className="game-panel w-full max-w-md p-5 space-y-4">
@@ -771,7 +839,10 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
       ? 'Invisible Studio Lock'
       : ITEMS[target.lockId]?.name || (isWorldLock ? 'World Lock' : 'Small Lock');
     const areaSpan = target.kind === 'small_lock' ? target.radius * 2 + 1 : 0;
-    const isOwner = target.owner === currentUsername;
+    const lowUser = currentUsername.toLowerCase();
+    const isOwner =
+      (target.owner && target.owner.toLowerCase() === lowUser) ||
+      (isWorldLock && isViewerMod && Boolean(world.invisibleLock));
     const accessList = isWorldLock
       ? world.worldAccess || []
       : world.smallLocks.find((l) => l.x === target.tx && l.y === target.ty)?.access || [];
@@ -779,7 +850,13 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
     const handleAddAccess = (e: React.FormEvent) => {
       e.preventDefault();
       const name = accessInput.trim();
-      if (!name || name === currentUsername || accessList.includes(name)) return;
+      if (
+        !name ||
+        name.toLowerCase() === lowUser ||
+        accessList.some((n) => n.toLowerCase() === name.toLowerCase())
+      ) {
+        return;
+      }
       onUpdateWorldSettings((prev) => {
         if (isWorldLock) {
           return {
@@ -940,7 +1017,7 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
           ) : (
             <p className="text-sm text-slate-200 font-sans">
               This lock belongs to <span className="font-bold text-[#f3e6b3]">{target.owner || 'someone'}</span>.
-              {accessList.includes(currentUsername)
+              {accessList.some((n) => n.toLowerCase() === lowUser)
                 ? ' You have builder access!'
                 : ' Ask the owner to add your username with their Wrench.'}
             </p>

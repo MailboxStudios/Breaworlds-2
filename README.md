@@ -1,6 +1,6 @@
-# BREA WORLDS 2
+# BREA WORLDS 2 (Second Edition)
 
-**Breaworlds 2** is a 2D sandbox world-building game and account portal by **Bitdawn Studios** (with help from **Mailbox Studios**). Build custom worlds, break and place blocks, plant and splice seeds into new trees, earn Gems, equip wearables, and lock your worlds.
+**Breaworlds 2** is the **Second Edition** of Breaworlds — a 2D sandbox world-building game and account portal by **Bitdawn Studios** (with help from **Mailbox Studios**). Build custom worlds, break and place blocks, plant and splice seeds into new trees, earn Gems, equip wearables, trade with World & Titanium Locks, and lock your worlds.
 
 ---
 
@@ -8,7 +8,7 @@
 
 - **Account Portal**: Register, log in, recover an account, or jump straight in as a Guest. Includes a direct **Breaworlds Discord Server** tab (`https://discord.gg/breaworlds`) and soundtrack toggle.
 - **Playable 2D Sandbox Engine**: Smooth 60fps Canvas 2D platformer with coyote time, jump buffering, block cracking, particle bursts, and falling snow.
-- **Live Online Multiplayer**: Real-time SSE world updates and live player presence across shared worlds, hosted at `https://breaworlds.ai.studio`.
+- **Live Online Multiplayer**: Real-time SSE world updates and live player presence across shared worlds, hosted at `https://ais-pre-5ii74it4uyumlwco4ilz67-1032899516452.europe-west2.run.app`.
 - **Worlds & Portal Travel**: Explore built-in worlds (`WINTER`, `START`, `FARM`, `TRADE`, `PARKOUR`) or type any custom world name to generate and save a brand-new world.
 - **Seed Splicing & Tree Farming**: Plant seeds on open ground, splice compatible seeds together to discover new recipes, and harvest ripe trees for blocks, bonus seeds, and Gems.
 - **Locks & World Protection**: Claim a 9x9 zone with a **Small Lock** or lock an entire world under your name with a **World Lock**.
@@ -51,7 +51,7 @@ Plant a base seed on open ground above a solid block, then plant the second seed
 
 Breaworlds 2 is an online game powered by `server.ts` (`/api/register`, `/api/login`, `/api/worlds`, and live SSE multiplayer streams). Publish directly from AI Studio or host on any Node.js cloud host (`npm run build && npm start`).
 
-This repo includes `.github/workflows/pages.yml` for GitHub Actions verification and GitHub Pages routing on pushes to `main`.
+This repo includes `.github/workflows/pages.yml` which builds and deploys the full playable Breaworlds 2 web game directly to GitHub Pages (connected to the live multiplayer server, with automatic offline sandbox fallback) on every push to `main`.
 
 ### Option 2: Download ZIP, Clone with Git, or Download `Breaworlds 2.exe`
 

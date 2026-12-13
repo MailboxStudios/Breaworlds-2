@@ -62,6 +62,7 @@ public class MainActivity extends AppCompatActivity {
                 String host = uri.getHost() != null ? uri.getHost().toLowerCase() : "";
                 if (
                     host.endsWith("run.app")
+                        || host.endsWith("github.io")
                         || host.endsWith("breaworlds.ai.studio")
                         || host.equals("localhost")
                         || host.equals("127.0.0.1")
