@@ -4,7 +4,21 @@ import { gameAudio } from '../game/audio';
 import { drawPixelCharacter } from '../game/characterSprite';
 import { getBgTileCanvas, getTileCanvas } from '../game/tileRenderer';
 import { drawBackWearable, drawHeadAndToolWearables, drawPixelItemIcon } from '../game/wearableRenderer';
-import { isCreatorMod, OverheadBubble, PlayerProfile, RemotePlayerState, WorldData, WrenchTarget } from '../game/types';
+import {
+  isCreatorMod,
+  OverheadBubble,
+  PlayerProfile,
+  RemotePlayerState,
+  WorldData,
+  WorldDeltaPayload,
+  WrenchTarget,
+} from '../game/types';
+
+export type ClientWorldDelta = Partial<WorldDeltaPayload> & {
+  action: WorldDeltaPayload['action'];
+  tx: number;
+  ty: number;
+};
 
 interface GameCanvasProps {
   world: WorldData;
@@ -14,11 +28,11 @@ interface GameCanvasProps {
   remotePlayers?: RemotePlayerState[];
   chatBubbles?: Record<string, OverheadBubble>;
   playerPosRef?: React.MutableRefObject<{ x: number; y: number; facing: 1 | -1 }>;
-  onPositionBroadcast?: (x: number, y: number, facing: 1 | -1) => void;
+  onPositionBroadcast?: (x: number, y: number, facing: 1 | -1, punching?: boolean) => void;
   onWrenchInspect?: (target: WrenchTarget) => void;
   onPickupWorldDrop?: (dropId: string) => void;
   onUpdateProfile: (updater: (prev: PlayerProfile) => PlayerProfile) => void;
-  onWorldMutated: (world: WorldData) => void;
+  onWorldMutated: (world: WorldData, delta?: ClientWorldDelta) => void;
   onToast: (msg: string, tone?: 'info' | 'warn' | 'good') => void;
   onHealthChange: (hp: number) => void;
   onRespawnTrigger?: number;
@@ -273,10 +287,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     let cachedSkyHeight = 0;
     const remoteLerp = new Map<string, { x: number; y: number }>();
     const claimedDrops = new Map<string, number>();
-    let lastPresenceSentAt = 0;
+    let lastPresenceSentAt = -2500;
     let lastSentX = -999;
     let lastSentY = -999;
     let lastSentFacing: 1 | -1 = 1;
+    let lastSentPunch = false;
 
     const heldKeys = heldKeysRef.current;
     let jumpJustPressed = false;
@@ -486,17 +501,20 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       return true;
     };
 
-    const persistWorldSoon = (w: WorldData) => {
+    const persistWorldSoon = (w: WorldData, delta?: ClientWorldDelta) => {
       simRef.current.worldDirty = true;
-      onWorldMutatedRef.current({
-        ...w,
-        tiles: [...w.tiles],
-        bgTiles: [...w.bgTiles],
-        trees: w.trees.map((t) => ({ ...t })),
-        smallLocks: w.smallLocks.map((l) => ({ ...l })),
-        vendingMachines: w.vendingMachines ? { ...w.vendingMachines } : undefined,
-        signs: w.signs ? { ...w.signs } : undefined,
-      });
+      onWorldMutatedRef.current(
+        {
+          ...w,
+          tiles: [...w.tiles],
+          bgTiles: [...w.bgTiles],
+          trees: w.trees.map((t) => ({ ...t })),
+          smallLocks: w.smallLocks.map((l) => ({ ...l })),
+          vendingMachines: w.vendingMachines ? { ...w.vendingMachines } : undefined,
+          signs: w.signs ? { ...w.signs } : undefined,
+        },
+        delta,
+      );
     };
 
     const handleTileAction = (tx: number, ty: number, forcePunch: boolean) => {
@@ -720,7 +738,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             spawnParticles((tx + 0.5) * TILE_SIZE, (ty + 0.5) * TILE_SIZE, '#4ade80', 8, 120);
             gameAudio.playPunch();
           }
-          persistWorldSoon(w);
+          persistWorldSoon(w, { action: 'harvest_tree', tx, ty });
           return;
         }
 
@@ -809,7 +827,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           }
           spawnParticles((tx + 0.5) * TILE_SIZE, (ty + 0.5) * TILE_SIZE, blockItem.color, 14, 175);
           gameAudio.playBreak();
-          persistWorldSoon(w);
+          persistWorldSoon(w, { action: 'break_tile', tx, ty });
         } else {
           s.damageMap.set(key, { hits: nextHits, flashUntil: now + 90 });
           spawnParticles((tx + 0.5) * TILE_SIZE, (ty + 0.5) * TILE_SIZE, blockItem.accentColor, 5, 95);
@@ -861,18 +879,24 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           s.shakeIntensity = 3.5;
           gameAudio.playSplice();
           onToastRef.current(`Spliced ${resultSeed?.name}! +${recipe.bonusGems} Gems`, 'good');
-          persistWorldSoon(w);
+          persistWorldSoon(w, {
+            action: 'splice_tree',
+            tx,
+            ty,
+            tree: { ...existingTree },
+          });
           return;
         }
 
         if (tileId === 'air' && ty + 1 < w.height && isSolidAt(w, tx, ty + 1)) {
-          w.trees.push({
+          const planted = {
             x: tx,
             y: ty,
             seedId: activeItem.id,
             plantedAt: Date.now(),
             growDurationMs: activeItem.growDurationMs || 6000,
-          });
+          };
+          w.trees.push(planted);
           onUpdateProfileRef.current((prev) => ({
             ...prev,
             inventory: {
@@ -882,7 +906,12 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           }));
           spawnParticles((tx + 0.5) * TILE_SIZE, (ty + 0.8) * TILE_SIZE, '#4ade80', 9, 110);
           gameAudio.playPlant();
-          persistWorldSoon(w);
+          persistWorldSoon(w, {
+            action: 'plant_tree',
+            tx,
+            ty,
+            tree: planted,
+          });
         } else {
           onToastRef.current('Plant seeds on open air above a solid block.', 'info');
         }
@@ -986,7 +1015,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           },
         }));
         spawnParticles((tx + 0.5) * TILE_SIZE, (ty + 0.5) * TILE_SIZE, activeItem.color, 7, 100);
-        persistWorldSoon(w);
+        persistWorldSoon(w, { action: 'set_tile', tx, ty, tileId: activeItem.id });
       }
     };
 
@@ -1355,19 +1384,27 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               f.x = Math.random() * viewW;
             }
           }
-          // Broadcast online presence smoothly (~120ms when moving, ~1800ms idle)
+          // Broadcast online presence smoothly (~45ms when moving/punching, ~1500ms idle)
           if (onPositionBroadcastRef.current) {
+            const isPunching = s.punchTimer > 0;
             const moved =
               Math.abs(s.px - lastSentX) > 2 ||
               Math.abs(s.py - lastSentY) > 2 ||
-              s.facing !== lastSentFacing;
-            const interval = moved ? 120 : 1800;
+              s.facing !== lastSentFacing ||
+              isPunching !== lastSentPunch;
+            const interval = moved ? 45 : 1500;
             if (now - lastPresenceSentAt >= interval) {
               lastPresenceSentAt = now;
               lastSentX = s.px;
               lastSentY = s.py;
               lastSentFacing = s.facing;
-              onPositionBroadcastRef.current(Math.round(s.px), Math.round(s.py), s.facing);
+              lastSentPunch = isPunching;
+              onPositionBroadcastRef.current(
+                Math.round(s.px),
+                Math.round(s.py),
+                s.facing,
+                isPunching,
+              );
             }
           }
         }
@@ -2103,8 +2140,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       for (const rp of remotePlayersRef.current) {
         activeRemoteIds.add(rp.id);
         const cur = remoteLerp.get(rp.id) || { x: rp.x, y: rp.y };
-        cur.x += (rp.x - cur.x) * Math.min(1, dt * 14);
-        cur.y += (rp.y - cur.y) * Math.min(1, dt * 14);
+        cur.x += (rp.x - cur.x) * Math.min(1, dt * 24);
+        cur.y += (rp.y - cur.y) * Math.min(1, dt * 24);
         remoteLerp.set(rp.id, cur);
 
         ctx.save();
@@ -2115,13 +2152,15 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         ctx.fill();
         drawBackGear(rp.wearables, rp.facing);
 
+        const remotePunchExtend = rp.punching ? rp.facing * 8 : 0;
         drawPixelCharacter(ctx, {
           skinColor: rp.skinColor,
           facing: rp.facing,
           scale: 1.125,
+          punchExtend: remotePunchExtend,
         });
 
-        drawHeadAndTool(rp.wearables, rp.facing, 0);
+        drawHeadAndTool(rp.wearables, rp.facing, remotePunchExtend);
         ctx.restore();
 
         drawPlayerTag(cur.x + s.w / 2, cur.y - 13, rp.username, '#a7f3d0', rp.clanTag);

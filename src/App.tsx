@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { TitlePortal } from './components/TitlePortal';
-import { GameCanvas } from './components/GameCanvas';
+import { ClientWorldDelta, GameCanvas } from './components/GameCanvas';
 import {
   BackpackModal,
   ClanModal,
@@ -17,7 +17,7 @@ import { SkinColorModal } from './components/SkinColorModal';
 import { ItemIcon } from './components/ItemIcon';
 import { ITEMS, SHOP_PRODUCTS, SPLICING_RECIPES } from './game/items';
 import { gameAudio } from './game/audio';
-import { apiUrl, probeServerHealth } from './game/api';
+import { apiUrl, probeServerHealth, wsUrl } from './game/api';
 import { DEFAULT_SKIN_COLOR, normalizeSkinColor } from './game/skinColors';
 import {
   getOrCreateLocalWorld,
@@ -36,6 +36,7 @@ import {
   RemotePlayerState,
   VendingCurrency,
   WorldData,
+  WorldDeltaPayload,
   WorldSummary,
   WrenchTarget,
 } from './game/types';
@@ -43,9 +44,13 @@ import {
 const GUEST_STORAGE_KEY = 'breaworlds2_guest_profile_v1';
 const AUTH_STORAGE_KEY = 'breaworlds2_auth_session_v1';
 
+function generateGuestUsername(): string {
+  return `Guest_${1000 + Math.floor(Math.random() * 9000)}`;
+}
+
 function createGuestProfile(): PlayerProfile {
   return {
-    username: 'GuestBuilder',
+    username: generateGuestUsername(),
     email: '',
     gems: 200,
     inventory: {
@@ -95,11 +100,24 @@ export default function App() {
         if (parsed.player) return parsed.player;
       }
       const savedGuest = localStorage.getItem(GUEST_STORAGE_KEY);
-      if (savedGuest) return JSON.parse(savedGuest);
+      if (savedGuest) {
+        const guest = JSON.parse(savedGuest) as PlayerProfile;
+        if (guest && guest.username === 'GuestBuilder') {
+          guest.username = generateGuestUsername();
+          localStorage.setItem(GUEST_STORAGE_KEY, JSON.stringify(guest));
+        }
+        return guest;
+      }
     } catch {
       // ignore storage errors
     }
-    return createGuestProfile();
+    const fresh = createGuestProfile();
+    try {
+      localStorage.setItem(GUEST_STORAGE_KEY, JSON.stringify(fresh));
+    } catch {
+      // ignore
+    }
+    return fresh;
   });
 
   const [world, setWorld] = useState<WorldData | null>(null);
@@ -132,12 +150,20 @@ export default function App() {
   const [toast, setToast] = useState<{ msg: string; tone: 'info' | 'warn' | 'good' } | null>(null);
 
   const playerPosRef = useRef<{ x: number; y: number; facing: 1 | -1 }>({ x: 300, y: 500, facing: 1 });
+  const playerSnapshotRef = useRef<PlayerProfile>(player);
+  playerSnapshotRef.current = player;
+  const activeWorldNameRef = useRef<string | null>(null);
+  activeWorldNameRef.current = world?.name || null;
+  const authTokenRef = useRef<string | null>(authToken);
+  authTokenRef.current = authToken;
+  const wsRef = useRef<WebSocket | null>(null);
   const clientIdRef = useRef<string>(
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
       ? crypto.randomUUID()
       : `bw_${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`,
   );
   const missedHeartbeatsRef = useRef<number>(0);
+  const sandboxUpgradeInFlightRef = useRef<boolean>(false);
   const toastTimerRef = useRef<number | null>(null);
   const worldSaveTimerRef = useRef<number | null>(null);
   const pendingWorldSaveRef = useRef<WorldData | null>(null);
@@ -151,7 +177,7 @@ export default function App() {
   }, []);
 
   const verifyOnline = useCallback(async () => {
-    const status = await probeServerHealth(4500);
+    const status = await probeServerHealth(2200);
     const ok = status === 'online';
     if (ok) {
       missedHeartbeatsRef.current = 0;
@@ -193,26 +219,68 @@ export default function App() {
       .catch(() => {});
   }, [authToken]);
 
+  const upgradeSandboxToOnline = useCallback(async () => {
+    if (sandboxUpgradeInFlightRef.current) return false;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return false;
+    sandboxUpgradeInFlightRef.current = true;
+    try {
+      const status = await probeServerHealth(2000);
+      if (status !== 'online') return false;
+      const wName = activeWorldNameRef.current;
+      if (wName) {
+        const res = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(wName)}`), {
+          cache: 'no-store',
+          headers: { Accept: 'application/json' },
+        });
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (!res.ok || !ct.includes('application/json')) return false;
+        const data = await res.json().catch(() => null);
+        if (data?.world) {
+          setWorld(data.world);
+          setRemotePlayers(
+            Array.isArray(data.players)
+              ? (data.players as RemotePlayerState[]).filter((p) => p.id !== clientIdRef.current)
+              : [],
+          );
+        }
+      }
+      missedHeartbeatsRef.current = 0;
+      setIsOnline(true);
+      setOfflineSandbox(false);
+      showToast('Connected to Live Multiplayer!', 'good');
+      return true;
+    } catch {
+      return false;
+    } finally {
+      sandboxUpgradeInFlightRef.current = false;
+    }
+  }, [showToast]);
+
   const handleRetryOnline = useCallback(async () => {
     setRetryingOnline(true);
     const [ok] = await Promise.all([
-      verifyOnline(),
-      new Promise((r) => setTimeout(r, 320)),
+      offlineSandbox ? upgradeSandboxToOnline() : verifyOnline(),
+      new Promise((r) => setTimeout(r, 150)),
     ]);
     setRetryingOnline(false);
     if (ok) {
-      setOfflineSandbox(false);
-      showToast('Reconnected to Breaworlds 2!', 'good');
+      if (!offlineSandbox) {
+        showToast('Reconnected to Breaworlds 2!', 'good');
+      }
     } else if (typeof navigator !== 'undefined' && !navigator.onLine) {
       showToast('Oops... Please Connect Back to Your Internet to play online.', 'warn');
     } else {
-      showToast('Online server is still unreachable. You can continue in Offline Sandbox!', 'warn');
+      showToast('Server still waking up — Sandbox will auto-connect to multiplayer!', 'info');
     }
-  }, [showToast, verifyOnline]);
+  }, [offlineSandbox, showToast, upgradeSandboxToOnline, verifyOnline]);
 
   useEffect(() => {
     const onOnline = () => {
-      verifyOnline();
+      if (offlineSandbox) {
+        void upgradeSandboxToOnline();
+      } else {
+        void verifyOnline();
+      }
     };
     const onOffline = () => {
       missedHeartbeatsRef.current = 2;
@@ -221,9 +289,19 @@ export default function App() {
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
 
+    const intervalMs = offlineSandbox ? 2500 : 7500;
     const heartbeat = window.setInterval(async () => {
-      if (offlineSandbox) return;
-      const status = await probeServerHealth(4500);
+      if (offlineSandbox) {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+        await upgradeSandboxToOnline();
+        return;
+      }
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        missedHeartbeatsRef.current = 0;
+        setIsOnline(true);
+        return;
+      }
+      const status = await probeServerHealth(2200);
       if (status === 'online') {
         missedHeartbeatsRef.current = 0;
         setIsOnline(true);
@@ -233,14 +311,14 @@ export default function App() {
           setIsOnline(false);
         }
       }
-    }, 10000);
+    }, intervalMs);
 
     return () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
       window.clearInterval(heartbeat);
     };
-  }, [offlineSandbox, verifyOnline]);
+  }, [offlineSandbox, upgradeSandboxToOnline, verifyOnline]);
 
   const flushWorldSave = useCallback(async () => {
     const pending = pendingWorldSaveRef.current;
@@ -255,16 +333,15 @@ export default function App() {
       return;
     }
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (authToken) headers.Authorization = `Bearer ${authToken}`;
+    if (authToken && !authToken.startsWith('local_')) headers.Authorization = `Bearer ${authToken}`;
     try {
       const res = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(pending.name)}`), {
         method: 'PUT',
         headers,
         body: JSON.stringify({
           clientId: clientIdRef.current,
-          tiles: pending.tiles,
-          bgTiles: pending.bgTiles,
-          trees: pending.trees,
+          username: playerSnapshotRef.current.username,
+          settingsOnly: true,
           owner: pending.owner,
           worldLockPos: pending.worldLockPos,
           worldLockId: pending.worldLockId,
@@ -401,7 +478,7 @@ export default function App() {
     async (worldName: string, forceLocal = false) => {
       await flushWorldSave();
       const onlineCheck = typeof navigator === 'undefined' || navigator.onLine;
-      if (onlineCheck && !offlineSandbox && !forceLocal) {
+      if (onlineCheck && !forceLocal) {
         try {
           const res = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(worldName)}`), {
             cache: 'no-store',
@@ -439,9 +516,9 @@ export default function App() {
       setActiveModal('none');
       setPhase('PLAYING');
       gameAudio.playPortal();
-      showToast(`Entered ${localWorld.name} (Offline Sandbox)`, 'info');
+      showToast(`Entered ${localWorld.name} (Syncing Multiplayer...)`, 'info');
     },
-    [flushWorldSave, loadWorldList, offlineSandbox, showToast],
+    [flushWorldSave, loadClansData, loadWorldList, showToast],
   );
 
   const handleStartFromPortal = useCallback(
@@ -455,9 +532,8 @@ export default function App() {
           // ignore
         }
       }
-      const isLocalAccount = Boolean(token && token.startsWith('local_'));
-      setOfflineSandbox(isLocalAccount);
-      enterWorld(startWorld, isLocalAccount);
+      setOfflineSandbox(false);
+      void enterWorld(startWorld, false);
     },
     [enterWorld],
   );
@@ -499,7 +575,7 @@ export default function App() {
                 discoveredSplices: toSync.discoveredSplices,
               }),
             }).catch(() => {});
-          }, 350);
+          }, 150);
         }
         return next;
       });
@@ -529,6 +605,14 @@ export default function App() {
 
   useEffect(() => {
     if (phase === 'TITLE_MENU' || !world?.name || !isOnline || offlineSandbox) {
+      if (wsRef.current) {
+        try {
+          wsRef.current.close();
+        } catch {
+          // ignore
+        }
+        wsRef.current = null;
+      }
       if (phase === 'TITLE_MENU') {
         setRemotePlayers([]);
         setChatMessages([]);
@@ -536,52 +620,112 @@ export default function App() {
       }
       return;
     }
-    const worldName = world.name;
-    const streamUrl = apiUrl(
-      `/api/worlds/${encodeURIComponent(worldName)}/stream?clientId=${encodeURIComponent(clientIdRef.current)}&username=${encodeURIComponent(player.username)}`,
-    );
-    const es = new EventSource(streamUrl);
 
-    es.addEventListener('players', (ev) => {
-      try {
-        const parsed = JSON.parse((ev as MessageEvent).data);
+    const worldName = world.name;
+    let disposed = false;
+    let es: EventSource | null = null;
+    let ws: WebSocket | null = null;
+    let wsPingTimer: number | null = null;
+    let wsRetryTimer: number | null = null;
+    let wsRetryAttempt = 0;
+    let lastResyncAt = 0;
+
+    const applyWorldDelta = (prev: WorldData | null, delta: WorldDeltaPayload): WorldData | null => {
+      if (!prev || prev.name !== delta.worldName) return prev;
+      const nextTiles = [...prev.tiles];
+      let nextTrees = prev.trees;
+      if (
+        (delta.action === 'set_tile' || delta.action === 'break_tile') &&
+        typeof delta.tx === 'number' &&
+        typeof delta.ty === 'number' &&
+        typeof delta.tileId === 'string'
+      ) {
+        const idx = delta.ty * prev.width + delta.tx;
+        if (idx >= 0 && idx < nextTiles.length) {
+          nextTiles[idx] = delta.tileId;
+        }
+      }
+      if ((delta.action === 'plant_tree' || delta.action === 'splice_tree') && delta.tree) {
+        const t = delta.tree;
+        const foundIdx = prev.trees.findIndex((item) => item.x === t.x && item.y === t.y);
+        nextTrees = foundIdx >= 0 ? prev.trees.map((item, i) => (i === foundIdx ? t : item)) : [...prev.trees, t];
+      } else if (delta.action === 'harvest_tree' && delta.removeTreeAt) {
+        const rm = delta.removeTreeAt;
+        nextTrees = prev.trees.filter((item) => !(item.x === rm.x && item.y === rm.y));
+      }
+      return {
+        ...prev,
+        tiles: nextTiles,
+        trees: nextTrees,
+        ...(delta.owner !== undefined ? { owner: delta.owner } : {}),
+        ...(delta.worldLockPos !== undefined ? { worldLockPos: delta.worldLockPos } : {}),
+        ...(delta.worldLockId !== undefined ? { worldLockId: delta.worldLockId } : {}),
+        ...(delta.worldAccess !== undefined ? { worldAccess: delta.worldAccess } : {}),
+        ...(delta.worldClanAccess !== undefined ? { worldClanAccess: delta.worldClanAccess } : {}),
+        ...(delta.smallLocks !== undefined ? { smallLocks: delta.smallLocks } : {}),
+        ...(delta.vendingMachines !== undefined ? { vendingMachines: delta.vendingMachines } : {}),
+        ...(delta.signs !== undefined ? { signs: delta.signs } : {}),
+        ...(delta.theme !== undefined ? { theme: delta.theme } : {}),
+        updatedAt: delta.updatedAt || prev.updatedAt,
+      };
+    };
+
+    const handleRealtimeEvent = (eventName: string, parsed: Record<string, unknown>) => {
+      if (disposed || !parsed) return;
+      missedHeartbeatsRef.current = 0;
+
+      if (eventName === 'pong') return;
+
+      if (eventName === 'players') {
         if (Array.isArray(parsed.players)) {
           setRemotePlayers(
-            parsed.players.filter((p: RemotePlayerState) => p.id !== clientIdRef.current),
+            (parsed.players as RemotePlayerState[]).filter((p) => p.id !== clientIdRef.current),
           );
         }
-      } catch {
-        // ignore malformed frame
+        return;
       }
-    });
 
-    es.addEventListener('world_update', (ev) => {
-      try {
-        const parsed = JSON.parse((ev as MessageEvent).data);
-        if (parsed?.world && parsed.world.name === worldName) {
-          setWorld(parsed.world);
+      if (eventName === 'player_state') {
+        const rp = parsed.player as RemotePlayerState | undefined;
+        if (!rp || rp.id === clientIdRef.current) return;
+        setRemotePlayers((prev) => {
+          const idx = prev.findIndex((item) => item.id === rp.id);
+          if (idx < 0) return [...prev, rp];
+          const next = [...prev];
+          next[idx] = rp;
+          return next;
+        });
+        return;
+      }
+
+      if (eventName === 'world_update') {
+        const nextWorld = parsed.world as WorldData | undefined;
+        if (nextWorld && nextWorld.name === worldName) {
+          setWorld(nextWorld);
         }
-      } catch {
-        // ignore malformed frame
+        return;
       }
-    });
 
-    es.addEventListener('drops_update', (ev) => {
-      try {
-        const parsed = JSON.parse((ev as MessageEvent).data);
+      if (eventName === 'world_delta') {
+        const delta = parsed.delta as WorldDeltaPayload | undefined;
+        if (delta && delta.worldName === worldName) {
+          setWorld((prev) => applyWorldDelta(prev, delta));
+        }
+        return;
+      }
+
+      if (eventName === 'drops_update') {
         if (Array.isArray(parsed.droppedItems)) {
           setWorld((prev) =>
-            prev && prev.name === worldName ? { ...prev, droppedItems: parsed.droppedItems } : prev,
+            prev && prev.name === worldName
+              ? { ...prev, droppedItems: parsed.droppedItems as WorldData['droppedItems'] }
+              : prev,
           );
         }
-      } catch {
-        // ignore malformed frame
+        return;
       }
-    });
 
-    es.addEventListener('chat_history', (ev) => {
-      try {
-        const parsed = JSON.parse((ev as MessageEvent).data);
+      if (eventName === 'chat_history') {
         if (Array.isArray(parsed.messages)) {
           setChatMessages((prev) => {
             const clanOnly = prev.filter((m) => m.kind === 'clan');
@@ -594,14 +738,10 @@ export default function App() {
               .slice(-60);
           });
         }
-      } catch {
-        // ignore
+        return;
       }
-    });
 
-    es.addEventListener('clan_chat_history', (ev) => {
-      try {
-        const parsed = JSON.parse((ev as MessageEvent).data);
+      if (eventName === 'clan_chat_history') {
         if (Array.isArray(parsed.messages)) {
           const hist = parsed.messages as ChatMessage[];
           setClanChatMessages(hist);
@@ -615,15 +755,11 @@ export default function App() {
               .slice(-60);
           });
         }
-      } catch {
-        // ignore
+        return;
       }
-    });
 
-    es.addEventListener('clan_chat', (ev) => {
-      try {
-        const parsed = JSON.parse((ev as MessageEvent).data);
-        const msg = parsed?.message as ChatMessage | undefined;
+      if (eventName === 'clan_chat') {
+        const msg = parsed.message as ChatMessage | undefined;
         if (!msg) return;
         setClanChatMessages((prev) =>
           prev.some((m) => m.id === msg.id) ? prev : [...prev.slice(-59), msg],
@@ -631,18 +767,14 @@ export default function App() {
         setChatMessages((prev) =>
           prev.some((m) => m.id === msg.id) ? prev : [...prev.slice(-59), msg],
         );
-        if (msg.sender !== 'Clan' && msg.sender.toLowerCase() !== player.username.toLowerCase()) {
+        if (msg.sender !== 'Clan' && msg.sender.toLowerCase() !== playerSnapshotRef.current.username.toLowerCase()) {
           gameAudio.playPlace();
         }
-      } catch {
-        // ignore
+        return;
       }
-    });
 
-    es.addEventListener('clan_update', (ev) => {
-      try {
-        const parsed = JSON.parse((ev as MessageEvent).data);
-        const nextClan = (parsed?.clan as ClanData | null) ?? null;
+      if (eventName === 'clan_update') {
+        const nextClan = (parsed.clan as ClanData | null) ?? null;
         setMyClan(nextClan);
         handleUpdateProfile(
           (prev) => ({
@@ -656,20 +788,16 @@ export default function App() {
         if (!nextClan) {
           setClanChatMessages([]);
           setChatChannel('world');
-          if (parsed?.kickedBy) {
+          if (typeof parsed.kickedBy === 'string') {
             showToast(`Removed from clan by ${parsed.kickedBy}.`, 'warn');
           }
         }
         void loadClansData();
-      } catch {
-        // ignore
+        return;
       }
-    });
 
-    es.addEventListener('chat', (ev) => {
-      try {
-        const parsed = JSON.parse((ev as MessageEvent).data);
-        const msg = parsed?.message as ChatMessage | undefined;
+      if (eventName === 'chat') {
+        const msg = parsed.message as ChatMessage | undefined;
         if (!msg) return;
         setChatMessages((prev) =>
           prev.some((m) => m.id === msg.id) ? prev : [...prev.slice(-60), msg],
@@ -684,32 +812,24 @@ export default function App() {
             },
           }));
         }
-      } catch {
-        // ignore
+        return;
       }
-    });
 
-    es.addEventListener('whisper', (ev) => {
-      try {
-        const parsed = JSON.parse((ev as MessageEvent).data);
-        const msg = parsed?.message as ChatMessage | undefined;
+      if (eventName === 'whisper') {
+        const msg = parsed.message as ChatMessage | undefined;
         if (!msg) return;
         setChatMessages((prev) =>
           prev.some((m) => m.id === msg.id) ? prev : [...prev.slice(-60), msg],
         );
-        if (msg.sender && msg.sender.toLowerCase() !== player.username.toLowerCase()) {
+        if (msg.sender && msg.sender.toLowerCase() !== playerSnapshotRef.current.username.toLowerCase()) {
           setLastWhisperSender(msg.sender);
           gameAudio.playPlace();
         }
-      } catch {
-        // ignore
+        return;
       }
-    });
 
-    es.addEventListener('super_broadcast', (ev) => {
-      try {
-        const parsed = JSON.parse((ev as MessageEvent).data);
-        const msg = parsed?.message as ChatMessage | undefined;
+      if (eventName === 'super_broadcast') {
+        const msg = parsed.message as ChatMessage | undefined;
         if (!msg) return;
         setChatMessages((prev) =>
           prev.some((m) => m.id === msg.id) ? prev : [...prev.slice(-60), msg],
@@ -721,15 +841,11 @@ export default function App() {
           until: Date.now() + 7000,
         });
         gameAudio.playGem();
-      } catch {
-        // ignore
+        return;
       }
-    });
 
-    es.addEventListener('force_kick', (ev) => {
-      try {
-        const parsed = JSON.parse((ev as MessageEvent).data);
-        if (parsed?.kind === 'ban') {
+      if (eventName === 'force_kick') {
+        if (parsed.kind === 'ban') {
           try {
             localStorage.removeItem(AUTH_STORAGE_KEY);
           } catch {
@@ -740,54 +856,317 @@ export default function App() {
           setWrenchTarget(null);
           setPhase('TITLE_MENU');
           showToast(
-            `Banned by ${parsed.by || 'Mod'}${parsed.reason ? `: ${parsed.reason}` : ''}`,
+            `Banned by ${typeof parsed.by === 'string' ? parsed.by : 'Mod'}${
+              typeof parsed.reason === 'string' && parsed.reason ? `: ${parsed.reason}` : ''
+            }`,
             'warn',
           );
           return;
         }
-        const kickedWorld = typeof parsed?.world === 'string' ? parsed.world : worldName;
+        const kickedWorld = typeof parsed.world === 'string' ? parsed.world : worldName;
         setActiveModal('none');
         setWrenchTarget(null);
-        showToast(`Kicked from ${kickedWorld} by ${parsed?.by || 'player'}.`, 'warn');
+        showToast(
+          `Kicked from ${kickedWorld} by ${typeof parsed.by === 'string' ? parsed.by : 'player'}.`,
+          'warn',
+        );
         if (kickedWorld !== 'START') {
-          enterWorld('START');
+          void enterWorld('START');
         } else {
           setPhase('TITLE_MENU');
         }
-      } catch {
-        // ignore
+        return;
       }
-    });
 
-    es.addEventListener('force_kill', (ev) => {
-      try {
-        const parsed = JSON.parse((ev as MessageEvent).data);
+      if (eventName === 'force_kill') {
         setRespawnCounter((c) => c + 1);
         setHp(3);
         setPhase('PLAYING');
-        showToast(`Mod ${parsed?.by || 'Staff'} zapped you back to the White Door!`, 'warn');
-      } catch {
-        // ignore
+        showToast(
+          `Mod ${typeof parsed.by === 'string' ? parsed.by : 'Staff'} zapped you back to the White Door!`,
+          'warn',
+        );
       }
-    });
+    };
+
+    const announcePresenceHttp = () => {
+      if (disposed) return;
+      const snap = playerSnapshotRef.current;
+      const pos = playerPosRef.current;
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const tok = authTokenRef.current;
+      if (tok && !tok.startsWith('local_')) headers.Authorization = `Bearer ${tok}`;
+      fetch(apiUrl(`/api/worlds/${encodeURIComponent(worldName)}/presence`), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          clientId: clientIdRef.current,
+          username: snap.username,
+          x: Math.round(pos.x),
+          y: Math.round(pos.y),
+          facing: pos.facing,
+          punching: false,
+          wearables: snap.wearables,
+          skinColor: snap.skinColor,
+        }),
+      })
+        .then((r) => (r.ok ? r.json().catch(() => null) : null))
+        .then((data) => {
+          if (!disposed && Array.isArray(data?.players)) {
+            setRemotePlayers(
+              (data.players as RemotePlayerState[]).filter((p) => p.id !== clientIdRef.current),
+            );
+          }
+        })
+        .catch(() => {});
+    };
+
+    const resyncWorldState = () => {
+      if (disposed) return;
+      const now = Date.now();
+      if (now - lastResyncAt < 400) return;
+      lastResyncAt = now;
+      fetch(apiUrl(`/api/worlds/${encodeURIComponent(worldName)}`), {
+        cache: 'no-store',
+        headers: { Accept: 'application/json' },
+      })
+        .then((r) => (r.ok ? r.json().catch(() => null) : null))
+        .then((data) => {
+          if (disposed || !data?.world || data.world.name !== worldName) return;
+          setWorld(data.world);
+          if (Array.isArray(data.players)) {
+            setRemotePlayers(
+              (data.players as RemotePlayerState[]).filter((p) => p.id !== clientIdRef.current),
+            );
+          }
+        })
+        .catch(() => {});
+    };
+
+    const sseEventNames = [
+      'players',
+      'player_state',
+      'world_update',
+      'world_delta',
+      'drops_update',
+      'chat_history',
+      'clan_chat_history',
+      'clan_chat',
+      'clan_update',
+      'chat',
+      'whisper',
+      'super_broadcast',
+      'force_kick',
+      'force_kill',
+    ];
+
+    const startSseFallback = () => {
+      if (disposed || es) return;
+      const snap = playerSnapshotRef.current;
+      const streamUrl = apiUrl(
+        `/api/worlds/${encodeURIComponent(worldName)}/stream?clientId=${encodeURIComponent(clientIdRef.current)}&username=${encodeURIComponent(snap.username)}`,
+      );
+      const source = new EventSource(streamUrl);
+      es = source;
+      for (const evtName of sseEventNames) {
+        source.addEventListener(evtName, (ev) => {
+          try {
+            const parsed = JSON.parse((ev as MessageEvent).data);
+            handleRealtimeEvent(evtName, parsed);
+          } catch {
+            // ignore malformed frame
+          }
+        });
+      }
+      source.onopen = () => {
+        if (disposed) return;
+        missedHeartbeatsRef.current = 0;
+        setIsOnline(true);
+        announcePresenceHttp();
+        resyncWorldState();
+      };
+      source.onerror = () => {
+        if (disposed) return;
+        resyncWorldState();
+      };
+    };
+
+    const connectWebSocket = () => {
+      if (disposed || typeof WebSocket === 'undefined') return;
+      if (wsPingTimer) {
+        window.clearInterval(wsPingTimer);
+        wsPingTimer = null;
+      }
+      try {
+        const socket = new WebSocket(wsUrl('/ws'));
+        ws = socket;
+        ws.onopen = () => {
+          if (disposed) {
+            socket.close();
+            return;
+          }
+          wsRetryAttempt = 0;
+          wsRef.current = socket;
+          missedHeartbeatsRef.current = 0;
+          setIsOnline(true);
+
+          // Close SSE fallback once live WebSocket takes over so events are never duplicated
+          if (es) {
+            es.close();
+            es = null;
+          }
+
+          const snap = playerSnapshotRef.current;
+          const pos = playerPosRef.current;
+          socket.send(
+            JSON.stringify({
+              type: 'join',
+              world: worldName,
+              clientId: clientIdRef.current,
+              username: snap.username,
+              token: authTokenRef.current || '',
+              x: Math.round(pos.x),
+              y: Math.round(pos.y),
+              facing: pos.facing,
+              wearables: snap.wearables,
+              skinColor: snap.skinColor,
+            }),
+          );
+          resyncWorldState();
+
+          wsPingTimer = window.setInterval(() => {
+            if (socket.readyState === WebSocket.OPEN) {
+              socket.send(JSON.stringify({ type: 'ping' }));
+            }
+          }, 7000);
+        };
+
+        ws.onmessage = (ev) => {
+          if (disposed) return;
+          try {
+            const frame = JSON.parse(String(ev.data)) as { event?: string; data?: Record<string, unknown> };
+            if (frame?.event && frame.data) {
+              handleRealtimeEvent(frame.event, frame.data);
+            }
+          } catch {
+            // ignore malformed frame
+          }
+        };
+
+        const handleWsDrop = () => {
+          if (wsRef.current === socket) {
+            wsRef.current = null;
+          }
+          if (wsPingTimer) {
+            window.clearInterval(wsPingTimer);
+            wsPingTimer = null;
+          }
+          if (disposed) return;
+          startSseFallback();
+          resyncWorldState();
+          if (!wsRetryTimer) {
+            const delay = Math.min(10000, 1500 * Math.pow(1.6, wsRetryAttempt));
+            wsRetryAttempt = Math.min(5, wsRetryAttempt + 1);
+            wsRetryTimer = window.setTimeout(() => {
+              wsRetryTimer = null;
+              connectWebSocket();
+            }, delay);
+          }
+        };
+
+        ws.onclose = handleWsDrop;
+        ws.onerror = () => {
+          // Let onclose trigger fallback & backoff reconnect
+        };
+      } catch {
+        startSseFallback();
+      }
+    };
+
+    const onVisibilityOrFocus = () => {
+      if (disposed || document.visibilityState === 'hidden') return;
+      resyncWorldState();
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        const snap = playerSnapshotRef.current;
+        const pos = playerPosRef.current;
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'presence',
+            x: Math.round(pos.x),
+            y: Math.round(pos.y),
+            facing: pos.facing,
+            wearables: snap.wearables,
+            skinColor: snap.skinColor,
+          }),
+        );
+      } else {
+        announcePresenceHttp();
+        connectWebSocket();
+      }
+    };
+
+    startSseFallback();
+    announcePresenceHttp();
+    connectWebSocket();
+    window.addEventListener('focus', onVisibilityOrFocus);
+    document.addEventListener('visibilitychange', onVisibilityOrFocus);
 
     return () => {
-      es.close();
+      disposed = true;
+      window.removeEventListener('focus', onVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', onVisibilityOrFocus);
+      if (wsPingTimer) window.clearInterval(wsPingTimer);
+      if (wsRetryTimer) window.clearTimeout(wsRetryTimer);
+      if (es) es.close();
+      if (ws) {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      }
+      if (wsRef.current === ws) {
+        wsRef.current = null;
+      }
     };
   }, [enterWorld, handleUpdateProfile, isOnline, loadClansData, offlineSandbox, phase, player.username, showToast, world?.name]);
 
   const handlePositionBroadcast = useCallback(
-    (x: number, y: number, facing: 1 | -1) => {
+    (x: number, y: number, facing: 1 | -1, punching = false) => {
       if (!world?.name || !isOnline || offlineSandbox) return;
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(
+            JSON.stringify({
+              type: 'presence',
+              x,
+              y,
+              facing,
+              punching,
+              wearables: player.wearables,
+              skinColor: player.skinColor,
+            }),
+          );
+          return;
+        } catch {
+          // fallback to HTTP presence below
+        }
+      }
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (authToken && !authToken.startsWith('local_')) {
+        headers.Authorization = `Bearer ${authToken}`;
+      }
       fetch(apiUrl(`/api/worlds/${encodeURIComponent(world.name)}/presence`), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           clientId: clientIdRef.current,
           username: player.username,
           x,
           y,
           facing,
+          punching,
           wearables: player.wearables,
           skinColor: player.skinColor,
         }),
@@ -795,30 +1174,63 @@ export default function App() {
         // Presence updates are best-effort; heartbeat manages offline state
       });
     },
-    [world?.name, isOnline, offlineSandbox, player.username, player.wearables, player.skinColor],
+    [authToken, world?.name, isOnline, offlineSandbox, player.username, player.wearables, player.skinColor],
   );
 
   const handleWorldMutated = useCallback(
-    (mutated: WorldData) => {
+    (mutated: WorldData, delta?: ClientWorldDelta) => {
       setWorld(mutated);
       saveLocalWorld(mutated);
       if (offlineSandbox) return;
+
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (authToken && !authToken.startsWith('local_')) headers.Authorization = `Bearer ${authToken}`;
+
+      if (delta) {
+        fetch(apiUrl(`/api/worlds/${encodeURIComponent(mutated.name)}/mutate`), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            clientId: clientIdRef.current,
+            username: playerSnapshotRef.current.username,
+            action: delta.action,
+            tx: delta.tx,
+            ty: delta.ty,
+            tileId: delta.tileId,
+            seedId: delta.tree?.seedId,
+            growDurationMs: delta.tree?.growDurationMs,
+          }),
+        })
+          .then(async (res) => {
+            if (res.ok) return;
+            const errData = await res.json().catch(() => null);
+            if ((res.status === 403 || res.status === 409 || res.status === 404) && errData?.world) {
+              if (errData.error) showToast(errData.error, 'warn');
+              setWorld(errData.world);
+              saveLocalWorld(errData.world);
+            } else if (res.status >= 500) {
+              void verifyOnline();
+            }
+          })
+          .catch(() => {
+            void verifyOnline();
+          });
+        return;
+      }
+
       pendingWorldSaveRef.current = mutated;
       if (worldSaveTimerRef.current) window.clearTimeout(worldSaveTimerRef.current);
       worldSaveTimerRef.current = window.setTimeout(() => {
         const toSave = pendingWorldSaveRef.current;
         pendingWorldSaveRef.current = null;
         if (!toSave) return;
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (authToken && !authToken.startsWith('local_')) headers.Authorization = `Bearer ${authToken}`;
         fetch(apiUrl(`/api/worlds/${encodeURIComponent(toSave.name)}`), {
           method: 'PUT',
           headers,
           body: JSON.stringify({
             clientId: clientIdRef.current,
-            tiles: toSave.tiles,
-            bgTiles: toSave.bgTiles,
-            trees: toSave.trees,
+            username: playerSnapshotRef.current.username,
+            settingsOnly: true,
             owner: toSave.owner,
             worldLockPos: toSave.worldLockPos,
             worldLockId: toSave.worldLockId,
@@ -853,7 +1265,7 @@ export default function App() {
           .catch(() => {
             void verifyOnline();
           });
-      }, 280);
+      }, 60);
     },
     [authToken, offlineSandbox, showToast, verifyOnline],
   );
@@ -1432,7 +1844,7 @@ export default function App() {
       await flushProfileSync();
       try {
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (authToken) headers.Authorization = `Bearer ${authToken}`;
+        if (authToken && !authToken.startsWith('local_')) headers.Authorization = `Bearer ${authToken}`;
         const res = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(world.name)}/vending/configure`), {
           method: 'POST',
           headers,
@@ -1558,7 +1970,7 @@ export default function App() {
       await flushProfileSync();
       try {
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (authToken) headers.Authorization = `Bearer ${authToken}`;
+        if (authToken && !authToken.startsWith('local_')) headers.Authorization = `Bearer ${authToken}`;
         const res = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(world.name)}/vending/buy`), {
           method: 'POST',
           headers,
@@ -1613,7 +2025,7 @@ export default function App() {
       await flushWorldSave();
       try {
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (authToken) headers.Authorization = `Bearer ${authToken}`;
+        if (authToken && !authToken.startsWith('local_')) headers.Authorization = `Bearer ${authToken}`;
         const res = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(world.name)}/sign`), {
           method: 'POST',
           headers,
@@ -1641,11 +2053,11 @@ export default function App() {
       if (!trimmed) return;
 
       const isMod =
-        Boolean(authToken) &&
+        Boolean(authToken && !authToken.startsWith('local_')) &&
         (player.username.toLowerCase() === 'mailbox' || player.username.toLowerCase() === 'bitdawn');
 
       const authHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (authToken) authHeaders.Authorization = `Bearer ${authToken}`;
+      if (authToken && !authToken.startsWith('local_')) authHeaders.Authorization = `Bearer ${authToken}`;
 
       if (trimmed.startsWith('/')) {
         const spaceIdx = trimmed.indexOf(' ');
@@ -2234,6 +2646,16 @@ export default function App() {
                 <span className="text-xs font-mono tabular-nums text-emerald-300">
                   {remotePlayers.length + 1} online
                 </span>
+                {offlineSandbox && (
+                  <button
+                    type="button"
+                    disabled={retryingOnline}
+                    onClick={() => void handleRetryOnline()}
+                    className="px-2 py-0.5 text-[11px] font-bold rounded-[3px] bg-amber-900/90 hover:bg-amber-800 border border-amber-500/70 text-amber-100 cursor-pointer whitespace-nowrap disabled:opacity-60"
+                  >
+                    {retryingOnline ? 'Syncing...' : 'Syncing MP'}
+                  </button>
+                )}
               </div>
 
               <span className="text-slate-600" aria-hidden="true">
@@ -2610,11 +3032,11 @@ export default function App() {
                 onClick={() => {
                   if (world) saveLocalWorld(world);
                   setOfflineSandbox(true);
-                  showToast('Switched to Offline Sandbox mode.', 'info');
+                  showToast('Sandbox active — auto-connecting to multiplayer.', 'info');
                 }}
                 className="game-btn w-full h-10 rounded-[3px] font-bold cursor-pointer"
               >
-                Continue in Offline Sandbox
+                Play Sandbox (Auto-Syncs Online)
               </button>
               <button
                 type="button"

@@ -1686,7 +1686,7 @@ export const ClanModal: React.FC<ClanModalProps> = ({
         {(offlineSandbox || !isAuthenticated) && (
           <div className="p-3 rounded-[3px] bg-amber-950/70 border border-amber-500/60 text-xs font-sans text-amber-100">
             {offlineSandbox
-              ? 'You are in Offline Sandbox mode. Reconnect online and sign in with an account to create or join clans and use cross-world Clan Chat.'
+              ? 'Reconnecting to live multiplayer... Once connected, sign in with an account to create or join clans and use cross-world Clan Chat.'
               : 'You are playing as a Guest. Sign in or register an online account from the Portal to create or join a clan!'}
           </div>
         )}

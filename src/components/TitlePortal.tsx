@@ -79,6 +79,8 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
   const [authToken, setAuthToken] = useState<string | null>(existingToken);
   const authPlayerRef = useRef<PlayerProfile | null>(existingPlayer);
   authPlayerRef.current = authPlayer;
+  const authTokenRef = useRef<string | null>(existingToken);
+  authTokenRef.current = authToken;
   const [generatedToken, setGeneratedToken] = useState<string | null>(null);
   const [backdropFailed, setBackdropFailed] = useState(false);
   const [retrying, setRetrying] = useState(false);
@@ -94,7 +96,10 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
 
   const applyProbeStatus = React.useCallback((status: ServerProbeStatus) => {
     if (status === 'online') {
-      setConnStatus(authPlayerRef.current ? 'authenticated' : 'online');
+      const hasOnlineToken = Boolean(
+        authPlayerRef.current && authTokenRef.current && !authTokenRef.current.startsWith('local_'),
+      );
+      setConnStatus(hasOnlineToken ? 'authenticated' : 'online');
       setBannerStatus((prev) =>
         prev.includes('Connect Back') || prev.includes('unreachable') || prev.includes('Session verification')
           ? 'Welcome to the Breaworlds 2 account portal.'
@@ -108,16 +113,16 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
     } else if (status === 'session_check') {
       setBannerStatus('Session verification needed — click Refresh Session to connect online.');
     } else {
-      setBannerStatus('Online server unreachable — local account & sandbox mode ready.');
+      setBannerStatus('Connecting to live multiplayer server — sandbox ready.');
     }
     return false;
   }, []);
 
   const checkConnection = React.useCallback(async () => {
-    let status = await probeServerHealth(4500);
+    let status = await probeServerHealth(2200);
     if (status === 'server_unreachable' || status === 'session_check') {
-      await new Promise((r) => setTimeout(r, 350));
-      status = await probeServerHealth(4500);
+      await new Promise((r) => setTimeout(r, 120));
+      status = await probeServerHealth(2200);
     }
     return applyProbeStatus(status);
   }, [applyProbeStatus]);
@@ -125,13 +130,13 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
   const handleRetryConnection = async () => {
     setRetrying(true);
     const [status] = await Promise.all([
-      probeServerHealth(4500),
-      new Promise((r) => setTimeout(r, 320)),
+      probeServerHealth(2200),
+      new Promise((r) => setTimeout(r, 150)),
     ]);
     const ok = applyProbeStatus(status);
     setRetrying(false);
     if (ok) {
-      setFeedback({ message: 'Connected! You are back online.', type: 'success' });
+      setFeedback({ message: 'Connected! Live multiplayer is ready.', type: 'success' });
     } else if (status === 'session_check') {
       setFeedback({
         message: 'Browser session needs verification. Click Refresh Session to connect online.',
@@ -140,21 +145,21 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
     } else if (status === 'server_unreachable') {
       setFeedback({
         message:
-          'Your internet works, but the online game server is unreachable or not published yet. You can register/log in locally or retry!',
+          'Server is still waking up. Enter Sandbox now and it will auto-connect to multiplayer!',
         type: 'info',
       });
     } else {
       setFeedback({
-        message: 'Oops... Please Connect Back to Your Internet to play very well.',
+        message: 'Oops... Please Connect Back to Your Internet to play online.',
         type: 'error',
       });
     }
   };
 
   useEffect(() => {
-    checkConnection();
+    void checkConnection();
     const handleOnline = () => {
-      checkConnection();
+      void checkConnection();
     };
     const handleOffline = () => {
       applyProbeStatus('offline');
@@ -166,6 +171,17 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
       window.removeEventListener('offline', handleOffline);
     };
   }, [applyProbeStatus, checkConnection]);
+
+  useEffect(() => {
+    if (connStatus === 'online' || connStatus === 'authenticated' || connStatus === 'offline') {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      void checkConnection();
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [checkConnection, connStatus]);
 
   // Enter key shortcut to launch game immediately when online
   useEffect(() => {
@@ -412,14 +428,14 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
   const connLabel =
     connStatus === 'authenticated'
       ? authToken?.startsWith('local_')
-        ? `Account service: local sandbox (${authPlayer?.username || 'Player'})`
+        ? `Account service: online (local profile ${authPlayer?.username || 'Player'})`
         : `Account service: authenticated (${authPlayer?.username || 'Player'})`
       : connStatus === 'online'
       ? 'Account service: online'
       : connStatus === 'session_check'
       ? 'Account service: session refresh needed'
       : connStatus === 'server_unreachable'
-      ? 'Account service: server unreachable (local sandbox ready)'
+      ? 'Account service: reconnecting to multiplayer...'
       : connStatus === 'offline'
       ? 'Account service: offline'
       : 'Account service: checking...';
@@ -740,16 +756,16 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
                     {connStatus === 'session_check'
                       ? 'Your browser needs a quick page refresh to verify your online session.'
                       : connStatus === 'server_unreachable'
-                      ? 'Your internet is connected, but the live multiplayer server is currently unreachable. Play in Offline Sandbox or retry!'
-                      : 'Oops... Please Connect Back to Your Internet to play online, or jump into Offline Sandbox mode!'}
+                      ? 'Connecting to live multiplayer server — jump into Sandbox now and it will auto-sync online!'
+                      : 'Oops... Please Connect Back to Your Internet to play online, or start Sandbox (auto-syncs when online)!'}
                   </p>
                   <div className="flex flex-col sm:flex-row gap-2">
                     <button
                       type="button"
-                      onClick={() => onStartGame(authPlayer, authToken, 'WINTER')}
+                      onClick={() => onStartGame(authPlayer, authToken, 'SANDBOX')}
                       className="flex-1 h-11 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 border-2 border-emerald-900 text-white text-sm font-bold cursor-pointer"
                     >
-                      {authPlayer ? `Play Sandbox (${authPlayer.username})` : 'Play Offline Sandbox'}
+                      {authPlayer ? `Play Sandbox (${authPlayer.username})` : 'Play Sandbox (Multiplayer)'}
                     </button>
                     {connStatus === 'session_check' ? (
                       <button
@@ -766,26 +782,33 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
                         onClick={handleRetryConnection}
                         className="h-11 px-4 rounded-[3px] game-btn text-sm font-bold cursor-pointer disabled:opacity-60"
                       >
-                        {retrying ? 'Retrying...' : 'Retry Online'}
+                        {retrying ? 'Connecting...' : 'Retry Online'}
                       </button>
                     )}
                   </div>
                 </div>
               ) : (
-                <div className="flex flex-col sm:flex-row gap-2.5">
+                <div className="flex flex-col sm:flex-row gap-2">
                   <button
                     type="button"
                     onClick={() => onStartGame(authPlayer, authToken, 'WINTER')}
-                    className="flex-1 h-12 px-5 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 border-2 border-emerald-900 text-white text-lg font-bold shadow-[inset_0_1px_rgba(255,255,255,0.22)] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                    className="flex-1 h-12 px-4 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 border-2 border-emerald-900 text-white text-lg font-bold shadow-[inset_0_1px_rgba(255,255,255,0.22)] transition-colors cursor-pointer whitespace-nowrap shrink-0"
                   >
                     {authPlayer ? `Play as ${authPlayer.username}` : 'Play as Guest'}
                   </button>
                   <button
                     type="button"
-                    onClick={() => onStartGame(authPlayer, authToken, 'START')}
-                    className="h-12 px-4 rounded-[3px] game-btn text-base font-bold cursor-pointer whitespace-nowrap shrink-0"
+                    onClick={() => onStartGame(authPlayer, authToken, 'SANDBOX')}
+                    className="h-12 px-3.5 rounded-[3px] game-btn text-sm sm:text-base font-bold cursor-pointer whitespace-nowrap shrink-0"
                   >
-                    Enter START
+                    Sandbox
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onStartGame(authPlayer, authToken, 'START')}
+                    className="h-12 px-3.5 rounded-[3px] game-btn text-sm sm:text-base font-bold cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    START
                   </button>
                 </div>
               )}

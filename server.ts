@@ -1,6 +1,8 @@
 import dotenv from 'dotenv';
 dotenv.config({ override: true });
 import express from 'express';
+import http from 'http';
+import { WebSocketServer, WebSocket } from 'ws';
 import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
@@ -418,6 +420,7 @@ async function loadStore(): Promise<void> {
   const starterNames = [
     'START',
     'WINTER',
+    'SANDBOX',
     'FARM',
     'TRADE',
     'PARKOUR',
@@ -487,12 +490,28 @@ async function loadStore(): Promise<void> {
 }
 
 let saveQueue: Promise<void> = Promise.resolve();
+let saveDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
 function saveStore(): Promise<void> {
+  if (saveDebounceTimer) {
+    clearTimeout(saveDebounceTimer);
+    saveDebounceTimer = null;
+  }
   saveQueue = saveQueue.then(async () => {
     await fs.mkdir(DATA_DIR, { recursive: true });
     await fs.writeFile(STORE_PATH, JSON.stringify(store), 'utf8');
   });
   return saveQueue;
+}
+
+function scheduleSaveStore(delayMs = 120): void {
+  if (saveDebounceTimer) {
+    clearTimeout(saveDebounceTimer);
+  }
+  saveDebounceTimer = setTimeout(() => {
+    saveDebounceTimer = null;
+    void saveStore();
+  }, delayMs);
 }
 
 function issueToken(username: string): string {
@@ -536,23 +555,100 @@ function withClanFields(profile: PlayerProfile): PlayerProfile {
   };
 }
 
-function hasWorldClanAccess(world: StoredWorld | undefined | null, username?: string | null): boolean {
-  if (!world || !username || !Array.isArray(world.worldClanAccess) || world.worldClanAccess.length === 0) {
-    return false;
-  }
+function hasClanAccessList(clanAccess: string[] | undefined, username?: string | null): boolean {
+  if (!username || !Array.isArray(clanAccess) || clanAccess.length === 0) return false;
   const clan = getPlayerClan(username);
   if (!clan) return false;
-  return world.worldClanAccess.some((cid) => cid.toLowerCase() === clan.id.toLowerCase());
+  return clanAccess.some((cid) => cid.toLowerCase() === clan.id.toLowerCase());
+}
+
+function hasWorldClanAccess(world: StoredWorld | undefined | null, username?: string | null): boolean {
+  return hasClanAccessList(world?.worldClanAccess, username);
+}
+
+const AREA_LOCK_RADIUS: Record<string, number> = {
+  small_lock: 4,
+  medium_lock: 8,
+  huge_lock: 14,
+  vending_lock: 0,
+};
+
+function isAreaLockId(id: string): boolean {
+  return id === 'small_lock' || id === 'medium_lock' || id === 'huge_lock' || id === 'vending_lock';
+}
+
+function resolveEffectiveActor(req: express.Request, bodyUsername?: unknown): {
+  username: string;
+  account: StoredAccount | null;
+  isMod: boolean;
+  canClaimRegisteredName: boolean;
+} {
+  const authAcc = getAuthAccount(req);
+  if (authAcc) {
+    return {
+      username: authAcc.username,
+      account: authAcc,
+      isMod: isModAccount(authAcc),
+      canClaimRegisteredName: true,
+    };
+  }
+  const raw = typeof bodyUsername === 'string' ? bodyUsername.trim().slice(0, 24) : '';
+  const username = raw || 'Guest';
+  // Unauthenticated guests cannot claim access privileges belonging to a registered account
+  const impersonating = Boolean(store.accounts[username.toLowerCase()]);
+  return {
+    username,
+    account: null,
+    isMod: false,
+    canClaimRegisteredName: !impersonating,
+  };
+}
+
+function canEditWorldTile(
+  world: StoredWorld,
+  tx: number,
+  ty: number,
+  username: string,
+  isMod: boolean,
+  canUseUserName = true,
+): boolean {
+  if (isMod) return true;
+  const lowUser = canUseUserName ? username.toLowerCase() : '';
+  if (world.invisibleLock || world.worldLockPos || world.owner) {
+    const ownerMatch = Boolean(lowUser && world.owner && world.owner.toLowerCase() === lowUser);
+    const accessMatch = Boolean(
+      lowUser && (world.worldAccess || []).some((u) => u.toLowerCase() === lowUser),
+    );
+    const clanMatch = canUseUserName && hasWorldClanAccess(world, username);
+    if (!ownerMatch && !accessMatch && !clanMatch) {
+      return false;
+    }
+  }
+  for (const lock of world.smallLocks || []) {
+    const radius = lock.radius ?? 4;
+    if (Math.abs(lock.x - tx) <= radius && Math.abs(lock.y - ty) <= radius) {
+      const lockOwner = Boolean(lowUser && lock.owner.toLowerCase() === lowUser);
+      const lockAccess = Boolean(
+        lowUser && (lock.access || []).some((u) => u.toLowerCase() === lowUser),
+      );
+      const lockClan = canUseUserName && hasClanAccessList(lock.clanAccess, username);
+      if (!lockOwner && !lockAccess && !lockClan) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 async function startServer() {
   await loadStore();
 
   const app = express();
+  const httpServer = http.createServer(app);
   app.use(express.json({ limit: '2mb' }));
   app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     res.setHeader('Access-Control-Max-Age', '86400');
     res.setHeader('Vary', 'Origin');
@@ -566,11 +662,12 @@ async function startServer() {
     next();
   });
 
-  app.get('/api/health', (_req, res) => {
+  app.get(['/api/health', '/api/ping'], (_req, res) => {
     res.json({
       status: 'online',
       service: 'Breaworlds 2 Account & World Service',
       version: '1.0.0 Beta',
+      ts: Date.now(),
     });
   });
 
@@ -772,6 +869,7 @@ async function startServer() {
     x: number;
     y: number;
     facing: 1 | -1;
+    punching?: boolean;
     wearables: {
       hat: string | null;
       wings: string | null;
@@ -798,17 +896,56 @@ async function startServer() {
     res: express.Response;
   }
 
+  interface WsSubscriber {
+    clientId: string;
+    username: string;
+    worldName: string;
+    account: StoredAccount | null;
+    ws: WebSocket;
+    isAlive: boolean;
+  }
+
   const worldSubscribers = new Map<string, Set<StreamSubscriber>>();
+  const worldWsClients = new Map<string, Set<WsSubscriber>>();
   const worldPlayers = new Map<string, Map<string, LivePlayer>>();
   const worldChats = new Map<string, ChatEntry[]>();
   const clanChats = new Map<string, ChatEntry[]>();
 
+  const sendWsPayload = (ws: WebSocket, eventName: string, payload: unknown): boolean => {
+    if (ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      ws.send(JSON.stringify({ event: eventName, data: payload }));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const hasActiveTransport = (worldName: string, clientId: string): boolean => {
+    const sseSubs = worldSubscribers.get(worldName);
+    if (sseSubs) {
+      for (const s of sseSubs) {
+        if (s.clientId === clientId) return true;
+      }
+    }
+    const wsSubs = worldWsClients.get(worldName);
+    if (wsSubs) {
+      for (const w of wsSubs) {
+        if (w.clientId === clientId && w.ws.readyState === WebSocket.OPEN) return true;
+      }
+    }
+    return false;
+  };
+
   const pruneAndGetPlayers = (worldName: string): LivePlayer[] => {
     const map = worldPlayers.get(worldName);
     if (!map) return [];
-    const cutoff = Date.now() - 12000;
+    const now = Date.now();
+    const cutoff = now - 20000;
     for (const [id, p] of map.entries()) {
-      if (p.lastSeen < cutoff) map.delete(id);
+      if (p.lastSeen < cutoff && !hasActiveTransport(worldName, id)) {
+        map.delete(id);
+      }
     }
     return Array.from(map.values());
   };
@@ -819,15 +956,42 @@ async function startServer() {
     payload: unknown,
     excludeClientId?: string,
   ) => {
-    const subs = worldSubscribers.get(worldName);
-    if (!subs || subs.size === 0) return;
-    const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
-    for (const sub of subs) {
-      if (excludeClientId && sub.clientId === excludeClientId) continue;
-      try {
-        sub.res.write(frame);
-      } catch {
-        subs.delete(sub);
+    const sseSubs = worldSubscribers.get(worldName);
+    if (sseSubs && sseSubs.size > 0) {
+      const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+      for (const sub of sseSubs) {
+        if (excludeClientId && sub.clientId === excludeClientId) continue;
+        try {
+          sub.res.write(frame);
+        } catch {
+          sseSubs.delete(sub);
+        }
+      }
+    }
+    const wsSubs = worldWsClients.get(worldName);
+    if (wsSubs && wsSubs.size > 0) {
+      const msg = JSON.stringify({ event: eventName, data: payload });
+      for (const sub of wsSubs) {
+        if (excludeClientId && sub.clientId === excludeClientId) continue;
+        if (sub.ws.readyState !== WebSocket.OPEN) {
+          wsSubs.delete(sub);
+          continue;
+        }
+        try {
+          sub.ws.send(msg);
+        } catch {
+          wsSubs.delete(sub);
+        }
+      }
+    }
+  };
+
+  const removeClientFromOtherWorlds = (clientId: string, activeWorld: string) => {
+    if (!clientId) return;
+    for (const [wName, pMap] of worldPlayers.entries()) {
+      if (wName === activeWorld) continue;
+      if (pMap.delete(clientId)) {
+        broadcastWorldEvent(wName, 'players', { players: pruneAndGetPlayers(wName) });
       }
     }
   };
@@ -843,6 +1007,53 @@ async function startServer() {
         }
       }
     }
+    const msg = JSON.stringify({ event: eventName, data: payload });
+    for (const wsSubs of worldWsClients.values()) {
+      for (const sub of wsSubs) {
+        if (sub.ws.readyState !== WebSocket.OPEN) {
+          wsSubs.delete(sub);
+          continue;
+        }
+        try {
+          sub.ws.send(msg);
+        } catch {
+          wsSubs.delete(sub);
+        }
+      }
+    }
+  };
+
+  const sendDirectEventToUser = (targetLower: string, eventName: string, payload: unknown): string | null => {
+    let matchedName: string | null = null;
+    const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const subs of worldSubscribers.values()) {
+      for (const sub of subs) {
+        if (sub.username.toLowerCase() === targetLower) {
+          matchedName = sub.username;
+          try {
+            sub.res.write(frame);
+          } catch {
+            subs.delete(sub);
+          }
+        }
+      }
+    }
+    const msg = JSON.stringify({ event: eventName, data: payload });
+    for (const wsSubs of worldWsClients.values()) {
+      for (const sub of wsSubs) {
+        if (sub.username.toLowerCase() === targetLower) {
+          matchedName = sub.username;
+          if (sub.ws.readyState === WebSocket.OPEN) {
+            try {
+              sub.ws.send(msg);
+            } catch {
+              wsSubs.delete(sub);
+            }
+          }
+        }
+      }
+    }
+    return matchedName;
   };
 
   const pushWorldChat = (worldName: string, entry: ChatEntry) => {
@@ -867,6 +1078,21 @@ async function startServer() {
           sub.res.write(frame);
         } catch {
           subs.delete(sub);
+        }
+      }
+    }
+    const msg = JSON.stringify({ event: eventName, data: payload });
+    for (const wsSubs of worldWsClients.values()) {
+      for (const sub of wsSubs) {
+        if (!memberSet.has(sub.username.toLowerCase())) continue;
+        if (sub.ws.readyState !== WebSocket.OPEN) {
+          wsSubs.delete(sub);
+          continue;
+        }
+        try {
+          sub.ws.send(msg);
+        } catch {
+          wsSubs.delete(sub);
         }
       }
     }
@@ -1166,20 +1392,11 @@ async function startServer() {
       clan.updatedAt = new Date().toISOString();
       await saveStore();
 
-      // Notify kicked member directly if online
-      for (const subs of worldSubscribers.values()) {
-        for (const sub of subs) {
-          if (sub.username.toLowerCase() === targetMember.username.toLowerCase()) {
-            try {
-              sub.res.write(
-                `event: clan_update\ndata: ${JSON.stringify({ clan: null, kickedBy: account.username })}\n\n`,
-              );
-            } catch {
-              // ignore
-            }
-          }
-        }
-      }
+      // Notify kicked member directly if online (SSE + WebSocket)
+      sendDirectEventToUser(targetMember.username.toLowerCase(), 'clan_update', {
+        clan: null,
+        kickedBy: account.username,
+      });
       broadcastClanEvent(clan.id, 'clan_update', { clan });
       pushClanChat(clan.id, {
         id: `clansys_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
@@ -1255,7 +1472,11 @@ async function startServer() {
 
   app.get('/api/staff', (_req, res) => {
     const staffMap = new Map<string, { username: string; world: string }>();
-    const allWorldNames = new Set<string>([...worldPlayers.keys(), ...worldSubscribers.keys()]);
+    const allWorldNames = new Set<string>([
+      ...worldPlayers.keys(),
+      ...worldSubscribers.keys(),
+      ...worldWsClients.keys(),
+    ]);
     for (const wName of allWorldNames) {
       for (const p of pruneAndGetPlayers(wName)) {
         const key = p.username.toLowerCase();
@@ -1266,6 +1487,16 @@ async function startServer() {
       const subs = worldSubscribers.get(wName);
       if (subs) {
         for (const sub of subs) {
+          const key = sub.username.toLowerCase();
+          if (STUDIO_GEM_BONUS_ACCOUNTS.has(key) && !staffMap.has(key)) {
+            staffMap.set(key, { username: sub.username, world: wName });
+          }
+        }
+      }
+      const wsSubs = worldWsClients.get(wName);
+      if (wsSubs) {
+        for (const sub of wsSubs) {
+          if (sub.ws.readyState !== WebSocket.OPEN) continue;
           const key = sub.username.toLowerCase();
           if (STUDIO_GEM_BONUS_ACCOUNTS.has(key) && !staffMap.has(key)) {
             staffMap.set(key, { username: sub.username, world: wName });
@@ -1296,10 +1527,16 @@ async function startServer() {
     const clientId = typeof req.query.clientId === 'string' ? req.query.clientId.slice(0, 64) : '';
     const username = typeof req.query.username === 'string' ? req.query.username.slice(0, 24) : 'Player';
 
-    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
+    res.write(':connected\n\n');
+
+    if (clientId) {
+      removeClientFromOtherWorlds(clientId, clean);
+    }
 
     if (!worldSubscribers.has(clean)) {
       worldSubscribers.set(clean, new Set());
@@ -1335,6 +1572,8 @@ async function startServer() {
     const keepAlive = setInterval(() => {
       try {
         res.write(':ping\n\n');
+        const pEntry = clientId ? worldPlayers.get(clean)?.get(clientId) : undefined;
+        if (pEntry) pEntry.lastSeen = Date.now();
       } catch {
         clearInterval(keepAlive);
       }
@@ -1343,7 +1582,7 @@ async function startServer() {
     req.on('close', () => {
       clearInterval(keepAlive);
       worldSubscribers.get(clean)?.delete(sub);
-      if (clientId && worldPlayers.get(clean)?.delete(clientId)) {
+      if (clientId && !hasActiveTransport(clean, clientId) && worldPlayers.get(clean)?.delete(clientId)) {
         broadcastWorldEvent(clean, 'players', { players: pruneAndGetPlayers(clean) });
       }
     });
@@ -1353,10 +1592,15 @@ async function startServer() {
     const raw = req.params.name || 'START';
     const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
     const clientId = typeof req.body?.clientId === 'string' ? req.body.clientId.slice(0, 64) : '';
-    const username = typeof req.body?.username === 'string' ? req.body.username.slice(0, 24) : 'Player';
+    const authAcc = getAuthAccount(req);
+    const username =
+      authAcc?.username ||
+      (typeof req.body?.username === 'string' ? req.body.username.trim().slice(0, 24) : 'Player') ||
+      'Player';
     const x = typeof req.body?.x === 'number' && Number.isFinite(req.body.x) ? req.body.x : 0;
     const y = typeof req.body?.y === 'number' && Number.isFinite(req.body.y) ? req.body.y : 0;
     const facing: 1 | -1 = req.body?.facing === -1 ? -1 : 1;
+    const punching = Boolean(req.body?.punching);
     const wearables =
       req.body?.wearables && typeof req.body.wearables === 'object'
         ? {
@@ -1375,13 +1619,17 @@ async function startServer() {
       return;
     }
 
+    removeClientFromOtherWorlds(clientId, clean);
+
     if (!worldPlayers.has(clean)) {
       worldPlayers.set(clean, new Map());
     }
+    const pMap = worldPlayers.get(clean)!;
+    const wasNew = !pMap.has(clientId);
     const liveClan = getPlayerClan(username);
     const presenceSkin =
       sanitizeSkinColor(req.body?.skinColor) || store.accounts[username.toLowerCase()]?.profile?.skinColor;
-    worldPlayers.get(clean)!.set(clientId, {
+    const liveEntry: LivePlayer = {
       id: clientId,
       username,
       clanTag: liveClan ? liveClan.tag : null,
@@ -1389,12 +1637,18 @@ async function startServer() {
       x,
       y,
       facing,
+      punching,
       wearables,
       lastSeen: Date.now(),
-    });
+    };
+    pMap.set(clientId, liveEntry);
 
-    broadcastWorldEvent(clean, 'players', { players: pruneAndGetPlayers(clean) }, clientId);
-    res.json({ ok: true });
+    if (wasNew) {
+      broadcastWorldEvent(clean, 'players', { players: pruneAndGetPlayers(clean) }, clientId);
+    } else {
+      broadcastWorldEvent(clean, 'player_state', { player: liveEntry }, clientId);
+    }
+    res.json({ ok: true, players: pruneAndGetPlayers(clean) });
   });
 
   app.post('/api/worlds/:name/chat', (req, res) => {
@@ -1433,49 +1687,43 @@ async function startServer() {
 
     if (kind === 'whisper' && targetName) {
       const targetLower = targetName.toLowerCase();
-      const delivered: StreamSubscriber[] = [];
+      let resolvedTarget: string | null = null;
       for (const subs of worldSubscribers.values()) {
         for (const sub of subs) {
           if (sub.username.toLowerCase() === targetLower) {
-            delivered.push(sub);
+            resolvedTarget = sub.username;
+            break;
           }
         }
+        if (resolvedTarget) break;
       }
-      if (delivered.length === 0) {
+      if (!resolvedTarget) {
+        for (const wsSubs of worldWsClients.values()) {
+          for (const sub of wsSubs) {
+            if (sub.ws.readyState === WebSocket.OPEN && sub.username.toLowerCase() === targetLower) {
+              resolvedTarget = sub.username;
+              break;
+            }
+          }
+          if (resolvedTarget) break;
+        }
+      }
+      if (!resolvedTarget) {
         res.status(404).json({ error: `Player "${targetName}" is not online right now.` });
         return;
       }
       const entry: ChatEntry = {
         id,
         sender: username,
-        target: delivered[0].username,
+        target: resolvedTarget,
         text,
         kind: 'whisper',
         world: clean,
         timestamp: now,
       };
-      const frame = `event: whisper\ndata: ${JSON.stringify({ message: entry })}\n\n`;
-      for (const sub of delivered) {
-        try {
-          sub.res.write(frame);
-        } catch {
-          // ignore closed socket
-        }
-      }
-      // Also echo back to sender if not already delivered (self-whisper handled cleanly)
+      sendDirectEventToUser(targetLower, 'whisper', { message: entry });
       if (username.toLowerCase() !== targetLower) {
-        const senderSubs = worldSubscribers.get(clean);
-        if (senderSubs) {
-          for (const sub of senderSubs) {
-            if (sub.clientId === clientId) {
-              try {
-                sub.res.write(frame);
-              } catch {
-                // ignore
-              }
-            }
-          }
-        }
+        sendDirectEventToUser(username.toLowerCase(), 'whisper', { message: entry });
       }
       res.json({ ok: true, message: entry });
       return;
@@ -1631,21 +1879,26 @@ async function startServer() {
       for (const [tok, userKey] of Object.entries(store.sessions)) {
         if (userKey === targetKey) delete store.sessions[tok];
       }
+      sendDirectEventToUser(targetKey, 'force_kick', {
+        kind: 'ban',
+        by: account.username,
+        reason,
+      });
       for (const [wName, subs] of worldSubscribers.entries()) {
         for (const sub of subs) {
-          if (sub.username.toLowerCase() === targetKey) {
-            try {
-              sub.res.write(
-                `event: force_kick\ndata: ${JSON.stringify({
-                  kind: 'ban',
-                  by: account.username,
-                  reason,
-                })}\n\n`,
-              );
-            } catch {
-              // ignore
+          if (sub.username.toLowerCase() === targetKey) subs.delete(sub);
+        }
+        const wsSubs = worldWsClients.get(wName);
+        if (wsSubs) {
+          for (const sub of wsSubs) {
+            if (sub.username.toLowerCase() === targetKey) {
+              wsSubs.delete(sub);
+              try {
+                sub.ws.close();
+              } catch {
+                // ignore
+              }
             }
-            subs.delete(sub);
           }
         }
         const pMap = worldPlayers.get(wName);
@@ -1711,24 +1964,10 @@ async function startServer() {
     }
 
     if (command === 'kill') {
-      let hitCount = 0;
-      for (const subs of worldSubscribers.values()) {
-        for (const sub of subs) {
-          if (sub.username.toLowerCase() === targetKey) {
-            hitCount++;
-            try {
-              sub.res.write(
-                `event: force_kill\ndata: ${JSON.stringify({
-                  by: account.username,
-                })}\n\n`,
-              );
-            } catch {
-              // ignore
-            }
-          }
-        }
-      }
-      if (hitCount === 0) {
+      const hitName = sendDirectEventToUser(targetKey, 'force_kill', {
+        by: account.username,
+      });
+      if (!hitName) {
         res.status(404).json({ error: `${displayTarget} is not online right now.` });
         return;
       }
@@ -1789,9 +2028,9 @@ async function startServer() {
       return;
     }
 
-    const subs = worldSubscribers.get(clean);
     let kickedName = targetRaw;
     let found = false;
+    const subs = worldSubscribers.get(clean);
     if (subs) {
       for (const sub of subs) {
         if (sub.username.toLowerCase() === targetLower) {
@@ -1809,6 +2048,21 @@ async function startServer() {
             // ignore
           }
           subs.delete(sub);
+        }
+      }
+    }
+    const wsSubs = worldWsClients.get(clean);
+    if (wsSubs) {
+      for (const sub of wsSubs) {
+        if (sub.username.toLowerCase() === targetLower) {
+          kickedName = sub.username;
+          found = true;
+          sendWsPayload(sub.ws, 'force_kick', {
+            kind: 'kick',
+            by: kicker,
+            world: clean,
+          });
+          wsSubs.delete(sub);
         }
       }
     }
@@ -2109,30 +2363,286 @@ async function startServer() {
     res.json({ ok: true, world: existing });
   });
 
+  app.post('/api/worlds/:name/mutate', async (req, res) => {
+    const raw = req.params.name || 'START';
+    const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
+    const existing = store.worlds[clean] || createInitialWorld(clean);
+    store.worlds[clean] = existing;
+
+    const actor = resolveEffectiveActor(req, req.body?.username);
+    const senderClientId = typeof req.body?.clientId === 'string' ? req.body.clientId.slice(0, 64) : undefined;
+    const action = typeof req.body?.action === 'string' ? req.body.action : '';
+    const tx = Number(req.body?.tx);
+    const ty = Number(req.body?.ty);
+
+    if (
+      !Number.isInteger(tx) ||
+      !Number.isInteger(ty) ||
+      tx < 0 ||
+      ty < 0 ||
+      tx >= WORLD_WIDTH ||
+      ty >= WORLD_HEIGHT
+    ) {
+      res.status(400).json({ error: 'Invalid tile coordinates' });
+      return;
+    }
+
+    if (!canEditWorldTile(existing, tx, ty, actor.username, actor.isMod, actor.canClaimRegisteredName)) {
+      res.status(403).json({
+        error: existing.invisibleLock
+          ? 'Protected by an Invisible Lock!'
+          : existing.owner
+          ? `World locked by ${existing.owner}.`
+          : 'This area is protected by a Lock.',
+        world: existing,
+      });
+      return;
+    }
+
+    const idx = ty * WORLD_WIDTH + tx;
+    const isProtectedSpawnTile =
+      (tx === existing.spawnX && ty === existing.spawnY) ||
+      (tx === existing.spawnX && ty === existing.spawnY + 1);
+    const nowIso = new Date().toISOString();
+
+    if (action === 'set_tile') {
+      const tileId = typeof req.body?.tileId === 'string' ? req.body.tileId.trim().slice(0, 48) : '';
+      if (!tileId || tileId === 'air' || tileId === 'white_door' || tileId === 'bedrock') {
+        res.status(400).json({ error: 'Invalid tile item.' });
+        return;
+      }
+      if (isProtectedSpawnTile || existing.tiles[idx] !== 'air') {
+        res.status(409).json({ error: 'Tile already occupied.', world: existing });
+        return;
+      }
+
+      if (tileId === 'world_lock' || tileId === 'titanium_lock') {
+        if (existing.worldLockPos || existing.invisibleLock) {
+          res.status(409).json({ error: 'This world already has a World Lock!', world: existing });
+          return;
+        }
+        existing.owner = actor.username;
+        existing.worldLockPos = { x: tx, y: ty };
+        existing.worldLockId = tileId;
+        existing.worldAccess = [];
+        existing.worldClanAccess = [];
+      } else if (isAreaLockId(tileId)) {
+        const newRadius = AREA_LOCK_RADIUS[tileId] ?? 4;
+        const lowUser = actor.canClaimRegisteredName ? actor.username.toLowerCase() : '';
+        const overlapsOther = existing.smallLocks.some((l) => {
+          const sameOwner = Boolean(lowUser && l.owner.toLowerCase() === lowUser);
+          const hasAccess = Boolean(lowUser && (l.access || []).some((u) => u.toLowerCase() === lowUser));
+          const hasClan = actor.canClaimRegisteredName && hasClanAccessList(l.clanAccess, actor.username);
+          if (sameOwner || hasAccess || hasClan) return false;
+          const otherR = l.radius ?? 4;
+          return Math.abs(l.x - tx) <= newRadius + otherR && Math.abs(l.y - ty) <= newRadius + otherR;
+        });
+        if (overlapsOther) {
+          res.status(409).json({ error: 'Too close to another builder’s Lock!', world: existing });
+          return;
+        }
+        existing.smallLocks.push({
+          x: tx,
+          y: ty,
+          owner: actor.username,
+          lockId: tileId,
+          radius: newRadius,
+        });
+        if (tileId === 'vending_lock') {
+          if (!existing.vendingMachines) existing.vendingMachines = {};
+          existing.vendingMachines[`${tx},${ty}`] = {
+            owner: actor.username,
+            itemId: null,
+            stock: 0,
+            currency: 'world_lock',
+            priceLocks: 1,
+            earnedWorldLocks: 0,
+            earnedTitaniumLocks: 0,
+          };
+        }
+      } else if (tileId === 'vending_machine') {
+        if (!existing.vendingMachines) existing.vendingMachines = {};
+        existing.vendingMachines[`${tx},${ty}`] = {
+          owner: actor.username,
+          itemId: null,
+          stock: 0,
+          currency: 'world_lock',
+          priceLocks: 1,
+          earnedWorldLocks: 0,
+          earnedTitaniumLocks: 0,
+        };
+      }
+
+      existing.tiles[idx] = tileId;
+      existing.updatedAt = nowIso;
+      const delta = {
+        worldName: clean,
+        action: 'set_tile',
+        tx,
+        ty,
+        tileId,
+        owner: existing.owner,
+        worldLockPos: existing.worldLockPos,
+        worldLockId: existing.worldLockId,
+        worldAccess: existing.worldAccess,
+        worldClanAccess: existing.worldClanAccess,
+        smallLocks: existing.smallLocks,
+        vendingMachines: existing.vendingMachines,
+        updatedAt: nowIso,
+      };
+      broadcastWorldEvent(clean, 'world_delta', { delta }, senderClientId);
+      scheduleSaveStore();
+      res.json({ ok: true, delta });
+      return;
+    }
+
+    if (action === 'break_tile') {
+      const currentTile = existing.tiles[idx];
+      if (isProtectedSpawnTile || !currentTile || currentTile === 'air' || currentTile === 'white_door' || currentTile === 'bedrock') {
+        res.status(409).json({ error: 'Nothing breakable here.', world: existing });
+        return;
+      }
+      const key = `${tx},${ty}`;
+      const vend = existing.vendingMachines?.[key];
+      if (
+        (currentTile === 'vending_machine' || currentTile === 'vending_lock') &&
+        vend &&
+        ((vend.stock || 0) > 0 || (vend.earnedWorldLocks || 0) > 0 || (vend.earnedTitaniumLocks || 0) > 0)
+      ) {
+        res.status(409).json({ error: 'Withdraw items and locks from vending machine first.', world: existing });
+        return;
+      }
+
+      existing.tiles[idx] = 'air';
+      if (currentTile === 'world_lock' || currentTile === 'titanium_lock') {
+        existing.owner = null;
+        existing.worldLockPos = null;
+        existing.worldLockId = null;
+        existing.worldAccess = [];
+        existing.worldClanAccess = [];
+      } else if (isAreaLockId(currentTile)) {
+        existing.smallLocks = existing.smallLocks.filter((l) => !(l.x === tx && l.y === ty));
+      }
+      if ((currentTile === 'vending_machine' || currentTile === 'vending_lock') && existing.vendingMachines) {
+        delete existing.vendingMachines[key];
+      }
+      if (currentTile === 'sign_block' && existing.signs) {
+        delete existing.signs[key];
+      }
+      existing.updatedAt = nowIso;
+      const delta = {
+        worldName: clean,
+        action: 'break_tile',
+        tx,
+        ty,
+        tileId: 'air',
+        owner: existing.owner,
+        worldLockPos: existing.worldLockPos,
+        worldLockId: existing.worldLockId,
+        worldAccess: existing.worldAccess,
+        worldClanAccess: existing.worldClanAccess,
+        smallLocks: existing.smallLocks,
+        vendingMachines: existing.vendingMachines,
+        signs: existing.signs,
+        updatedAt: nowIso,
+      };
+      broadcastWorldEvent(clean, 'world_delta', { delta }, senderClientId);
+      scheduleSaveStore();
+      res.json({ ok: true, delta });
+      return;
+    }
+
+    if (action === 'plant_tree' || action === 'splice_tree') {
+      const seedId = typeof req.body?.seedId === 'string' ? req.body.seedId.trim().slice(0, 48) : '';
+      const growRaw = Number(req.body?.growDurationMs);
+      const growDurationMs = Number.isFinite(growRaw) ? Math.max(1500, Math.min(300000, Math.floor(growRaw))) : 7000;
+      if (!seedId) {
+        res.status(400).json({ error: 'Missing seedId' });
+        return;
+      }
+      const existingTreeIdx = existing.trees.findIndex((t) => t.x === tx && t.y === ty);
+      const treeEntry: PlantedTree = {
+        x: tx,
+        y: ty,
+        seedId,
+        plantedAt: Date.now(),
+        growDurationMs,
+      };
+      if (existingTreeIdx >= 0) {
+        existing.trees[existingTreeIdx] = treeEntry;
+      } else {
+        existing.trees.push(treeEntry);
+      }
+      existing.updatedAt = nowIso;
+      const delta = {
+        worldName: clean,
+        action,
+        tx,
+        ty,
+        tree: treeEntry,
+        updatedAt: nowIso,
+      };
+      broadcastWorldEvent(clean, 'world_delta', { delta }, senderClientId);
+      scheduleSaveStore();
+      res.json({ ok: true, delta });
+      return;
+    }
+
+    if (action === 'harvest_tree') {
+      const before = existing.trees.length;
+      existing.trees = existing.trees.filter((t) => !(t.x === tx && t.y === ty));
+      if (existing.trees.length === before) {
+        res.status(404).json({ error: 'Tree already harvested.', world: existing });
+        return;
+      }
+      existing.updatedAt = nowIso;
+      const delta = {
+        worldName: clean,
+        action: 'harvest_tree',
+        tx,
+        ty,
+        removeTreeAt: { x: tx, y: ty },
+        updatedAt: nowIso,
+      };
+      broadcastWorldEvent(clean, 'world_delta', { delta }, senderClientId);
+      scheduleSaveStore();
+      res.json({ ok: true, delta });
+      return;
+    }
+
+    res.status(400).json({ error: 'Unknown mutation action.' });
+  });
+
   app.put('/api/worlds/:name', async (req, res) => {
     const raw = req.params.name || 'START';
     const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
     const existing = store.worlds[clean] || createInitialWorld(clean);
     const body = req.body;
     const senderClientId = typeof body?.clientId === 'string' ? body.clientId : undefined;
+    const settingsOnly = Boolean(body?.settingsOnly);
 
-    const authAcc = getAuthAccount(req);
+    const actor = resolveEffectiveActor(req, body?.username);
+    const authLower = actor.canClaimRegisteredName ? actor.username.toLowerCase() : '';
     const hasInvisibleOwner = Boolean(existing.invisibleLock || INVISIBLE_OWNED_WORLDS[clean]);
-    const authLower = authAcc?.username.toLowerCase() || '';
-    const canModifyInvisibleWorld =
-      !hasInvisibleOwner ||
-      (authAcc &&
-        ((existing.owner && existing.owner.toLowerCase() === authLower) ||
-          isModAccount(authAcc) ||
-          (existing.worldAccess || []).some((u) => u.toLowerCase() === authLower) ||
-          hasWorldClanAccess(existing, authAcc.username)));
+    const isWorldPrivileged =
+      actor.isMod ||
+      Boolean(
+        authLower &&
+          ((existing.owner && existing.owner.toLowerCase() === authLower) ||
+            (existing.worldAccess || []).some((u) => u.toLowerCase() === authLower) ||
+            hasWorldClanAccess(existing, actor.username)),
+      );
 
-    if (!canModifyInvisibleWorld) {
+    if (hasInvisibleOwner && !isWorldPrivileged) {
       res.status(403).json({ error: 'Protected by an Invisible Lock!' });
       return;
     }
+    if ((existing.worldLockPos || existing.owner) && !isWorldPrivileged) {
+      res.status(403).json({ error: `Locked by ${existing.owner}!` });
+      return;
+    }
 
-    if (Array.isArray(body?.tiles) && body.tiles.length === WORLD_WIDTH * WORLD_HEIGHT) {
+    if (!settingsOnly && Array.isArray(body?.tiles) && body.tiles.length === WORLD_WIDTH * WORLD_HEIGHT) {
       existing.tiles = body.tiles;
       existing.tiles[existing.spawnY * WORLD_WIDTH + existing.spawnX] = 'white_door';
       if (existing.spawnY + 1 < WORLD_HEIGHT) {
@@ -2153,7 +2663,7 @@ async function startServer() {
               ? (rawVend as VendingMachineData).owner.trim().slice(0, 24)
               : '';
           existing.vendingMachines[k] = {
-            owner: authAcc?.username || rawOwner || existing.owner || 'Player',
+            owner: actor.account?.username || rawOwner || existing.owner || 'Player',
             itemId: null,
             stock: 0,
             currency: 'world_lock',
@@ -2181,10 +2691,10 @@ async function startServer() {
         }
       }
     }
-    if (Array.isArray(body?.bgTiles) && body.bgTiles.length === WORLD_WIDTH * WORLD_HEIGHT) {
+    if (!settingsOnly && Array.isArray(body?.bgTiles) && body.bgTiles.length === WORLD_WIDTH * WORLD_HEIGHT) {
       existing.bgTiles = body.bgTiles;
     }
-    if (Array.isArray(body?.trees)) {
+    if (!settingsOnly && Array.isArray(body?.trees)) {
       existing.trees = body.trees;
     }
     if (hasInvisibleOwner) {
@@ -2192,7 +2702,7 @@ async function startServer() {
       existing.invisibleLock = true;
       existing.worldLockPos = null;
       existing.worldLockId = null;
-    } else {
+    } else if (!settingsOnly) {
       if (body?.owner !== undefined) {
         existing.owner = body.owner;
       }
@@ -2224,8 +2734,27 @@ async function startServer() {
     }
     existing.updatedAt = new Date().toISOString();
     store.worlds[clean] = existing;
-    await saveStore();
-    broadcastWorldEvent(clean, 'world_update', { world: existing }, senderClientId);
+    if (settingsOnly) {
+      broadcastWorldEvent(
+        clean,
+        'world_delta',
+        {
+          delta: {
+            worldName: clean,
+            action: 'settings',
+            worldAccess: existing.worldAccess,
+            worldClanAccess: existing.worldClanAccess,
+            smallLocks: existing.smallLocks,
+            theme: existing.theme,
+            updatedAt: existing.updatedAt,
+          },
+        },
+        senderClientId,
+      );
+    } else {
+      broadcastWorldEvent(clean, 'world_update', { world: existing }, senderClientId);
+    }
+    scheduleSaveStore();
     res.json({ world: existing });
   });
 
@@ -2435,10 +2964,246 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const wss = new WebSocketServer({ noServer: true });
+
+  wss.on('connection', (ws: WebSocket) => {
+    let currentSub: WsSubscriber | null = null;
+
+    const detachCurrent = () => {
+      if (!currentSub) return;
+      const oldWorld = currentSub.worldName;
+      const cid = currentSub.clientId;
+      worldWsClients.get(oldWorld)?.delete(currentSub);
+      if (cid && !hasActiveTransport(oldWorld, cid) && worldPlayers.get(oldWorld)?.delete(cid)) {
+        broadcastWorldEvent(oldWorld, 'players', { players: pruneAndGetPlayers(oldWorld) });
+      }
+      currentSub = null;
+    };
+
+    ws.on('pong', () => {
+      if (currentSub) {
+        currentSub.isAlive = true;
+        const p = worldPlayers.get(currentSub.worldName)?.get(currentSub.clientId);
+        if (p) p.lastSeen = Date.now();
+      }
+    });
+
+    ws.on('message', (rawBuf) => {
+      let msg: Record<string, unknown> | null = null;
+      try {
+        msg = JSON.parse(rawBuf.toString('utf8'));
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg !== 'object') return;
+      const msgType = msg.type;
+
+      if (msgType === 'ping') {
+        if (currentSub) {
+          currentSub.isAlive = true;
+          const p = worldPlayers.get(currentSub.worldName)?.get(currentSub.clientId);
+          if (p) p.lastSeen = Date.now();
+        }
+        sendWsPayload(ws, 'pong', { ts: Date.now() });
+        return;
+      }
+
+      if (msgType === 'join') {
+        const rawWorld = typeof msg.world === 'string' ? msg.world : 'START';
+        const cleanWorld = rawWorld.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
+        const clientId = typeof msg.clientId === 'string' ? msg.clientId.slice(0, 64) : '';
+        if (!clientId) return;
+
+        const token = typeof msg.token === 'string' ? msg.token.trim() : '';
+        const sessionUserKey = token && !token.startsWith('local_') ? store.sessions[token] : undefined;
+        const account = sessionUserKey ? store.accounts[sessionUserKey] || null : null;
+        const reqUsername = typeof msg.username === 'string' ? msg.username.trim().slice(0, 24) : 'Player';
+        const username = account?.username || reqUsername || 'Player';
+
+        const ban = store.bannedUsers?.[username.toLowerCase()];
+        if (ban) {
+          sendWsPayload(ws, 'force_kick', {
+            kind: 'ban',
+            by: ban.bannedBy,
+            reason: ban.reason,
+          });
+          ws.close();
+          return;
+        }
+
+        if (currentSub && (currentSub.worldName !== cleanWorld || currentSub.clientId !== clientId)) {
+          detachCurrent();
+        }
+
+        removeClientFromOtherWorlds(clientId, cleanWorld);
+
+        if (!worldWsClients.has(cleanWorld)) {
+          worldWsClients.set(cleanWorld, new Set());
+        }
+        if (!currentSub) {
+          currentSub = {
+            clientId,
+            username,
+            worldName: cleanWorld,
+            account,
+            ws,
+            isAlive: true,
+          };
+          worldWsClients.get(cleanWorld)!.add(currentSub);
+        } else {
+          currentSub.username = username;
+          currentSub.account = account;
+          currentSub.isAlive = true;
+        }
+
+        if (!store.worlds[cleanWorld]) {
+          store.worlds[cleanWorld] = createInitialWorld(cleanWorld);
+          scheduleSaveStore();
+        }
+
+        const x = typeof msg.x === 'number' && Number.isFinite(msg.x) ? msg.x : store.worlds[cleanWorld].spawnX * 36;
+        const y = typeof msg.y === 'number' && Number.isFinite(msg.y) ? msg.y : store.worlds[cleanWorld].spawnY * 36;
+        const facing: 1 | -1 = msg.facing === -1 ? -1 : 1;
+        const wearables =
+          msg.wearables && typeof msg.wearables === 'object'
+            ? {
+                hat: typeof (msg.wearables as Record<string, unknown>).hat === 'string' ? (msg.wearables as Record<string, string>).hat : null,
+                wings: typeof (msg.wearables as Record<string, unknown>).wings === 'string' ? (msg.wearables as Record<string, string>).wings : null,
+                tool: typeof (msg.wearables as Record<string, unknown>).tool === 'string' ? (msg.wearables as Record<string, string>).tool : null,
+              }
+            : { hat: null, wings: null, tool: null };
+
+        if (!worldPlayers.has(cleanWorld)) {
+          worldPlayers.set(cleanWorld, new Map());
+        }
+        const liveClan = getPlayerClan(username);
+        const skin = sanitizeSkinColor(msg.skinColor) || store.accounts[username.toLowerCase()]?.profile?.skinColor;
+        const liveEntry: LivePlayer = {
+          id: clientId,
+          username,
+          clanTag: liveClan ? liveClan.tag : null,
+          ...(skin ? { skinColor: skin } : {}),
+          x,
+          y,
+          facing,
+          punching: false,
+          wearables,
+          lastSeen: Date.now(),
+        };
+        worldPlayers.get(cleanWorld)!.set(clientId, liveEntry);
+
+        const currentPlayers = pruneAndGetPlayers(cleanWorld);
+        sendWsPayload(ws, 'players', { players: currentPlayers });
+        broadcastWorldEvent(cleanWorld, 'players', { players: currentPlayers }, clientId);
+
+        const history = worldChats.get(cleanWorld) || [];
+        if (history.length > 0) {
+          sendWsPayload(ws, 'chat_history', { messages: history.slice(-20) });
+        }
+        if (liveClan) {
+          const clanHistory = clanChats.get(liveClan.id) || [];
+          if (clanHistory.length > 0) {
+            sendWsPayload(ws, 'clan_chat_history', { messages: clanHistory.slice(-25) });
+          }
+        }
+        return;
+      }
+
+      if (msgType === 'presence' && currentSub) {
+        currentSub.isAlive = true;
+        const wName = currentSub.worldName;
+        if (!worldPlayers.has(wName)) {
+          worldPlayers.set(wName, new Map());
+        }
+        const pMap = worldPlayers.get(wName)!;
+        const prev = pMap.get(currentSub.clientId);
+        const liveClan = getPlayerClan(currentSub.username);
+        const skin =
+          sanitizeSkinColor(msg.skinColor) ||
+          store.accounts[currentSub.username.toLowerCase()]?.profile?.skinColor;
+        const wearables =
+          msg.wearables && typeof msg.wearables === 'object'
+            ? {
+                hat: typeof (msg.wearables as Record<string, unknown>).hat === 'string' ? (msg.wearables as Record<string, string>).hat : null,
+                wings: typeof (msg.wearables as Record<string, unknown>).wings === 'string' ? (msg.wearables as Record<string, string>).wings : null,
+                tool: typeof (msg.wearables as Record<string, unknown>).tool === 'string' ? (msg.wearables as Record<string, string>).tool : null,
+              }
+            : prev?.wearables || { hat: null, wings: null, tool: null };
+
+        const liveEntry: LivePlayer = {
+          id: currentSub.clientId,
+          username: currentSub.username,
+          clanTag: liveClan ? liveClan.tag : null,
+          ...(skin ? { skinColor: skin } : {}),
+          x: typeof msg.x === 'number' && Number.isFinite(msg.x) ? msg.x : prev?.x || 0,
+          y: typeof msg.y === 'number' && Number.isFinite(msg.y) ? msg.y : prev?.y || 0,
+          facing: msg.facing === -1 ? -1 : 1,
+          punching: Boolean(msg.punching),
+          wearables,
+          lastSeen: Date.now(),
+        };
+        pMap.set(currentSub.clientId, liveEntry);
+        broadcastWorldEvent(wName, 'player_state', { player: liveEntry }, currentSub.clientId);
+      }
+    });
+
+    ws.on('close', detachCurrent);
+    ws.on('error', detachCurrent);
+  });
+
+  const wsHeartbeat = setInterval(() => {
+    for (const [wName, subs] of worldWsClients.entries()) {
+      for (const sub of subs) {
+        if (!sub.isAlive) {
+          subs.delete(sub);
+          try {
+            sub.ws.terminate();
+          } catch {
+            // ignore
+          }
+          if (!hasActiveTransport(wName, sub.clientId) && worldPlayers.get(wName)?.delete(sub.clientId)) {
+            broadcastWorldEvent(wName, 'players', { players: pruneAndGetPlayers(wName) });
+          }
+          continue;
+        }
+        sub.isAlive = false;
+        try {
+          sub.ws.ping();
+        } catch {
+          subs.delete(sub);
+        }
+      }
+    }
+  }, 15000);
+  wsHeartbeat.unref?.();
+
+  httpServer.on('upgrade', (req, socket, head) => {
+    let pathname = '';
+    try {
+      pathname = new URL(req.url || '/', 'http://localhost').pathname;
+    } catch {
+      socket.destroy();
+      return;
+    }
+    if (pathname === '/ws' || pathname === '/api/ws') {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
+    } else {
+      socket.destroy();
+    }
+  });
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Breaworlds 2 server listening on http://0.0.0.0:${PORT}`);
     void ensureWindowsExe();
   });
+
+  const flushAndExit = () => {
+    void saveStore().finally(() => process.exit(0));
+  };
+  process.once('SIGINT', flushAndExit);
+  process.once('SIGTERM', flushAndExit);
 }
 
 startServer().catch((err) => {

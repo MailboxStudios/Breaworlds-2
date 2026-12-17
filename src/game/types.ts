@@ -116,12 +116,33 @@ export interface RemotePlayerState {
   x: number;
   y: number;
   facing: 1 | -1;
+  punching?: boolean;
   wearables: {
     hat: string | null;
     wings: string | null;
     tool: string | null;
   };
   lastSeen: number;
+}
+
+export interface WorldDeltaPayload {
+  worldName: string;
+  action: 'set_tile' | 'break_tile' | 'plant_tree' | 'splice_tree' | 'harvest_tree' | 'settings';
+  tx?: number;
+  ty?: number;
+  tileId?: string;
+  tree?: PlantedTree | null;
+  removeTreeAt?: { x: number; y: number };
+  owner?: string | null;
+  worldLockPos?: { x: number; y: number } | null;
+  worldLockId?: string | null;
+  worldAccess?: string[];
+  worldClanAccess?: string[];
+  smallLocks?: AreaLockEntry[];
+  vendingMachines?: Record<string, VendingMachineData>;
+  signs?: Record<string, string>;
+  theme?: WorldData['theme'];
+  updatedAt: string;
 }
 
 export interface PlayerProfile {

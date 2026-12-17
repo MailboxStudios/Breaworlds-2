@@ -8,19 +8,38 @@ export type ServerProbeStatus =
   | 'server_unreachable'
   | 'session_check';
 
+function isSameOriginHost(host: string): boolean {
+  const lower = host.toLowerCase();
+  return (
+    lower === 'localhost' ||
+    lower === '127.0.0.1' ||
+    lower === 'breaworlds.ai.studio' ||
+    lower.endsWith('.ai.studio') ||
+    lower.endsWith('.run.app') ||
+    lower.endsWith('.aistudio.google.com')
+  );
+}
+
 export function getApiBaseUrl(): string {
   if (typeof window !== 'undefined') {
     try {
       const params = new URLSearchParams(window.location.search);
       const paramServer = params.get('server')?.trim();
-      if (paramServer && /^https?:\/\/.+/i.test(paramServer)) {
+      if (paramServer === 'reset' || paramServer === 'local') {
+        localStorage.removeItem(CUSTOM_SERVER_STORAGE_KEY);
+      } else if (paramServer && /^https?:\/\/.+/i.test(paramServer)) {
         const clean = paramServer.replace(/\/+$/, '');
         localStorage.setItem(CUSTOM_SERVER_STORAGE_KEY, clean);
         return clean;
       }
       const savedServer = localStorage.getItem(CUSTOM_SERVER_STORAGE_KEY)?.trim();
       if (savedServer && /^https?:\/\/.+/i.test(savedServer)) {
-        return savedServer.replace(/\/+$/, '');
+        const cleanSaved = savedServer.replace(/\/+$/, '');
+        if (cleanSaved === window.location.origin.replace(/\/+$/, '')) {
+          localStorage.removeItem(CUSTOM_SERVER_STORAGE_KEY);
+        } else {
+          return cleanSaved;
+        }
       }
     } catch {
       // ignore URL/storage access errors
@@ -36,13 +55,7 @@ export function getApiBaseUrl(): string {
     return '';
   }
 
-  const host = window.location.hostname.toLowerCase();
-  if (
-    host === 'localhost' ||
-    host === '127.0.0.1' ||
-    host.endsWith('.run.app') ||
-    host.endsWith('.aistudio.google.com')
-  ) {
+  if (isSameOriginHost(window.location.hostname)) {
     return '';
   }
 
@@ -54,14 +67,27 @@ export function apiUrl(path: string): string {
   return `${getApiBaseUrl()}${normalized}`;
 }
 
+export function wsUrl(path: string): string {
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  const base = getApiBaseUrl();
+  if (base) {
+    return `${base.replace(/^http/i, 'ws')}${normalized}`;
+  }
+  if (typeof window === 'undefined') {
+    return `ws://localhost:3000${normalized}`;
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}${normalized}`;
+}
+
 export function getPublicAppUrl(): string {
+  if (typeof window !== 'undefined' && isSameOriginHost(window.location.hostname)) {
+    return window.location.origin;
+  }
   return LIVE_SERVER_ORIGIN;
 }
 
-export async function probeServerHealth(timeoutMs = 4500): Promise<ServerProbeStatus> {
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    return 'offline';
-  }
+async function probeEndpoint(url: string, timeoutMs: number): Promise<ServerProbeStatus> {
   const ctrl = new AbortController();
   const timer =
     typeof window !== 'undefined'
@@ -69,7 +95,7 @@ export async function probeServerHealth(timeoutMs = 4500): Promise<ServerProbeSt
       : setTimeout(() => ctrl.abort(), timeoutMs);
 
   try {
-    const res = await fetch(apiUrl('/api/health'), {
+    const res = await fetch(url, {
       cache: 'no-store',
       signal: ctrl.signal,
       headers: { Accept: 'application/json' },
@@ -105,6 +131,32 @@ export async function probeServerHealth(timeoutMs = 4500): Promise<ServerProbeSt
       clearTimeout(timer);
     }
   }
+}
+
+export async function probeServerHealth(timeoutMs = 2200): Promise<ServerProbeStatus> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return 'offline';
+  }
+  const primaryUrl = apiUrl('/api/ping');
+  const status = await probeEndpoint(primaryUrl, timeoutMs);
+  if (status === 'online') return 'online';
+
+  // Auto-recover if a stale saved custom server URL failed while same-origin /api/ping works
+  if (typeof window !== 'undefined') {
+    try {
+      const saved = localStorage.getItem(CUSTOM_SERVER_STORAGE_KEY);
+      if (saved && primaryUrl !== '/api/ping') {
+        const sameOriginStatus = await probeEndpoint('/api/ping', Math.min(1800, timeoutMs));
+        if (sameOriginStatus === 'online') {
+          localStorage.removeItem(CUSTOM_SERVER_STORAGE_KEY);
+          return 'online';
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return status;
 }
 
 export function isLikelyNetworkOrProxyError(err: unknown, response?: Response): boolean {
