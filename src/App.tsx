@@ -3,6 +3,7 @@ import { TitlePortal } from './components/TitlePortal';
 import { GameCanvas } from './components/GameCanvas';
 import {
   BackpackModal,
+  ClanModal,
   ItemActionModal,
   PauseModal,
   ShopModal,
@@ -12,9 +13,12 @@ import {
 } from './components/GameModals';
 import { ChatOverlay } from './components/ChatOverlay';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { SkinColorModal } from './components/SkinColorModal';
+import { ItemIcon } from './components/ItemIcon';
 import { ITEMS, SHOP_PRODUCTS, SPLICING_RECIPES } from './game/items';
 import { gameAudio } from './game/audio';
 import { apiUrl, probeServerHealth } from './game/api';
+import { DEFAULT_SKIN_COLOR, normalizeSkinColor } from './game/skinColors';
 import {
   getOrCreateLocalWorld,
   listLocalWorlds,
@@ -23,6 +27,8 @@ import {
 } from './game/localSandbox';
 import {
   ChatMessage,
+  ClanData,
+  ClanSummary,
   GamePhase,
   isCreatorMod,
   OverheadBubble,
@@ -57,6 +63,7 @@ function createGuestProfile(): PlayerProfile {
       wings: null,
       tool: null,
     },
+    skinColor: DEFAULT_SKIN_COLOR,
     discoveredSplices: [],
     createdAt: new Date().toISOString(),
   };
@@ -64,7 +71,7 @@ function createGuestProfile(): PlayerProfile {
 
 export default function App() {
   const [phase, setPhase] = useState<GamePhase>('TITLE_MENU');
-  const [activeModal, setActiveModal] = useState<'none' | 'worlds' | 'shop' | 'recipes' | 'bag'>('none');
+  const [activeModal, setActiveModal] = useState<'none' | 'worlds' | 'shop' | 'recipes' | 'bag' | 'clan' | 'skin'>('none');
   const [wrenchTarget, setWrenchTarget] = useState<WrenchTarget | null>(null);
   const [itemAction, setItemAction] = useState<{ mode: 'drop' | 'trash'; itemId: string } | null>(null);
   const [authToken, setAuthToken] = useState<string | null>(() => {
@@ -99,6 +106,10 @@ export default function App() {
   const [worldList, setWorldList] = useState<WorldSummary[]>([]);
   const [remotePlayers, setRemotePlayers] = useState<RemotePlayerState[]>([]);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [clanChatMessages, setClanChatMessages] = useState<ChatMessage[]>([]);
+  const [myClan, setMyClan] = useState<ClanData | null>(null);
+  const [allClans, setAllClans] = useState<ClanSummary[]>([]);
+  const [chatChannel, setChatChannel] = useState<'world' | 'clan'>('world');
   const [chatOpen, setChatOpen] = useState<boolean>(false);
   const [chatPrefill, setChatPrefill] = useState<string | null>(null);
   const [lastWhisperSender, setLastWhisperSender] = useState<string | null>(null);
@@ -108,6 +119,11 @@ export default function App() {
   const [hp, setHp] = useState<number>(3);
   const [respawnCounter, setRespawnCounter] = useState<number>(0);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(gameAudio.isEnabled());
+
+  useEffect(() => {
+    setSoundEnabled(gameAudio.isEnabled());
+    return gameAudio.subscribe(setSoundEnabled);
+  }, []);
   const [isOnline, setIsOnline] = useState<boolean>(
     typeof navigator !== 'undefined' ? navigator.onLine : true,
   );
@@ -253,6 +269,7 @@ export default function App() {
           worldLockPos: pending.worldLockPos,
           worldLockId: pending.worldLockId,
           worldAccess: pending.worldAccess,
+          worldClanAccess: pending.worldClanAccess,
           smallLocks: pending.smallLocks,
           vendingMachines: pending.vendingMachines,
           signs: pending.signs,
@@ -302,6 +319,7 @@ export default function App() {
           gems: pending.gems,
           inventory: pending.inventory,
           wearables: pending.wearables,
+          skinColor: pending.skinColor,
           discoveredSplices: pending.discoveredSplices,
         }),
       });
@@ -330,6 +348,55 @@ export default function App() {
     }
   }, [offlineSandbox]);
 
+  const loadClansData = useCallback(async () => {
+    if (offlineSandbox || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
+    try {
+      const listRes = await fetch(apiUrl('/api/clans'), { cache: 'no-store' });
+      if (listRes.ok) {
+        const listData = await listRes.json().catch(() => null);
+        if (Array.isArray(listData?.clans)) {
+          setAllClans(listData.clans);
+        }
+      }
+      if (authToken && !authToken.startsWith('local_')) {
+        const meRes = await fetch(apiUrl('/api/clans/me'), {
+          headers: { Authorization: `Bearer ${authToken}`, Accept: 'application/json' },
+          cache: 'no-store',
+        });
+        if (meRes.ok) {
+          const meData = await meRes.json().catch(() => null);
+          setMyClan(meData?.clan || null);
+          if (Array.isArray(meData?.chatHistory)) {
+            setClanChatMessages(meData.chatHistory);
+          } else if (!meData?.clan) {
+            setClanChatMessages([]);
+          }
+          if (meData?.player) {
+            setPlayer((prev) => ({
+              ...prev,
+              clanId: meData.player.clanId || null,
+              clanTag: meData.player.clanTag || null,
+              clanName: meData.player.clanName || null,
+            }));
+          }
+          if (!meData?.clan) {
+            setChatChannel('world');
+          }
+        }
+      } else {
+        setMyClan(null);
+        setClanChatMessages([]);
+        setChatChannel('world');
+      }
+    } catch {
+      // ignore transient network issues
+    }
+  }, [authToken, offlineSandbox]);
+
+  useEffect(() => {
+    void loadClansData();
+  }, [loadClansData]);
+
   const enterWorld = useCallback(
     async (worldName: string, forceLocal = false) => {
       await flushWorldSave();
@@ -357,6 +424,7 @@ export default function App() {
           gameAudio.playPortal();
           showToast(`Entered world ${data.world.name}`, 'info');
           loadWorldList();
+          void loadClansData();
           return;
         } catch {
           // Fall through seamlessly into Offline Sandbox mode
@@ -427,6 +495,7 @@ export default function App() {
                 gems: toSync.gems,
                 inventory: toSync.inventory,
                 wearables: toSync.wearables,
+                skinColor: toSync.skinColor,
                 discoveredSplices: toSync.discoveredSplices,
               }),
             }).catch(() => {});
@@ -514,8 +583,84 @@ export default function App() {
       try {
         const parsed = JSON.parse((ev as MessageEvent).data);
         if (Array.isArray(parsed.messages)) {
-          setChatMessages(parsed.messages);
+          setChatMessages((prev) => {
+            const clanOnly = prev.filter((m) => m.kind === 'clan');
+            const byId = new Map<string, ChatMessage>();
+            for (const m of [...clanOnly, ...(parsed.messages as ChatMessage[])]) {
+              byId.set(m.id, m);
+            }
+            return Array.from(byId.values())
+              .sort((a, b) => a.timestamp - b.timestamp)
+              .slice(-60);
+          });
         }
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener('clan_chat_history', (ev) => {
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data);
+        if (Array.isArray(parsed.messages)) {
+          const hist = parsed.messages as ChatMessage[];
+          setClanChatMessages(hist);
+          setChatMessages((prev) => {
+            const byId = new Map<string, ChatMessage>();
+            for (const m of [...prev, ...hist]) {
+              byId.set(m.id, m);
+            }
+            return Array.from(byId.values())
+              .sort((a, b) => a.timestamp - b.timestamp)
+              .slice(-60);
+          });
+        }
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener('clan_chat', (ev) => {
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data);
+        const msg = parsed?.message as ChatMessage | undefined;
+        if (!msg) return;
+        setClanChatMessages((prev) =>
+          prev.some((m) => m.id === msg.id) ? prev : [...prev.slice(-59), msg],
+        );
+        setChatMessages((prev) =>
+          prev.some((m) => m.id === msg.id) ? prev : [...prev.slice(-59), msg],
+        );
+        if (msg.sender !== 'Clan' && msg.sender.toLowerCase() !== player.username.toLowerCase()) {
+          gameAudio.playPlace();
+        }
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener('clan_update', (ev) => {
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data);
+        const nextClan = (parsed?.clan as ClanData | null) ?? null;
+        setMyClan(nextClan);
+        handleUpdateProfile(
+          (prev) => ({
+            ...prev,
+            clanId: nextClan ? nextClan.id : null,
+            clanTag: nextClan ? nextClan.tag : null,
+            clanName: nextClan ? nextClan.name : null,
+          }),
+          true,
+        );
+        if (!nextClan) {
+          setClanChatMessages([]);
+          setChatChannel('world');
+          if (parsed?.kickedBy) {
+            showToast(`Removed from clan by ${parsed.kickedBy}.`, 'warn');
+          }
+        }
+        void loadClansData();
       } catch {
         // ignore
       }
@@ -629,7 +774,7 @@ export default function App() {
     return () => {
       es.close();
     };
-  }, [enterWorld, isOnline, offlineSandbox, phase, player.username, showToast, world?.name]);
+  }, [enterWorld, handleUpdateProfile, isOnline, loadClansData, offlineSandbox, phase, player.username, showToast, world?.name]);
 
   const handlePositionBroadcast = useCallback(
     (x: number, y: number, facing: 1 | -1) => {
@@ -644,12 +789,13 @@ export default function App() {
           y,
           facing,
           wearables: player.wearables,
+          skinColor: player.skinColor,
         }),
       }).catch(() => {
         // Presence updates are best-effort; heartbeat manages offline state
       });
     },
-    [world?.name, isOnline, offlineSandbox, player.username, player.wearables],
+    [world?.name, isOnline, offlineSandbox, player.username, player.wearables, player.skinColor],
   );
 
   const handleWorldMutated = useCallback(
@@ -677,6 +823,7 @@ export default function App() {
             worldLockPos: toSave.worldLockPos,
             worldLockId: toSave.worldLockId,
             worldAccess: toSave.worldAccess,
+            worldClanAccess: toSave.worldClanAccess,
             smallLocks: toSave.smallLocks,
             vendingMachines: toSave.vendingMachines,
             signs: toSave.signs,
@@ -781,6 +928,16 @@ export default function App() {
       gameAudio.playPlace();
     },
     [handleUpdateProfile],
+  );
+
+  const handleSaveSkinColor = useCallback(
+    (hex: string) => {
+      const clean = normalizeSkinColor(hex);
+      handleUpdateProfile((prev) => ({ ...prev, skinColor: clean }));
+      gameAudio.playPlace();
+      showToast('Updated character skin color!', 'good');
+    },
+    [handleUpdateProfile, showToast],
   );
 
   const handleDropOrTrash = useCallback(
@@ -957,6 +1114,189 @@ export default function App() {
       });
     },
     [handleWorldMutated],
+  );
+
+  const handleToggleWorldClanAccess = useCallback(
+    (clanId: string, grant: boolean) => {
+      if (!world) return;
+      handleUpdateWorldSettings((prev) => {
+        const cur = prev.worldClanAccess || [];
+        const next = grant
+          ? cur.includes(clanId)
+            ? cur
+            : [...cur, clanId]
+          : cur.filter((cid) => cid !== clanId);
+        return { ...prev, worldClanAccess: next };
+      });
+      gameAudio.playLock();
+      showToast(
+        grant
+          ? `Shared ${world.name} World Lock access with your clan!`
+          : `Revoked clan access from ${world.name}.`,
+        grant ? 'good' : 'info',
+      );
+    },
+    [handleUpdateWorldSettings, showToast, world],
+  );
+
+  const handleCreateClan = useCallback(
+    async (name: string, tag: string, description: string) => {
+      if (!authToken || authToken.startsWith('local_') || offlineSandbox) {
+        showToast('Sign in online to create a clan.', 'warn');
+        return;
+      }
+      try {
+        const res = await fetch(apiUrl('/api/clans/create'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({ name, tag, description }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || 'Could not create clan.', 'warn');
+          return;
+        }
+        setMyClan(data.clan || null);
+        if (Array.isArray(data.chatHistory)) {
+          setClanChatMessages(data.chatHistory);
+        }
+        if (data.player) {
+          handleUpdateProfile(() => data.player, true);
+        }
+        gameAudio.playGem();
+        showToast(`Founded [${data.clan?.tag}] ${data.clan?.name}!`, 'good');
+        void loadClansData();
+      } catch {
+        showToast('Could not reach clan server.', 'warn');
+      }
+    },
+    [authToken, handleUpdateProfile, loadClansData, offlineSandbox, showToast],
+  );
+
+  const handleJoinClan = useCallback(
+    async (clanId: string) => {
+      if (!authToken || authToken.startsWith('local_') || offlineSandbox) {
+        showToast('Sign in online to join a clan.', 'warn');
+        return;
+      }
+      try {
+        const res = await fetch(apiUrl(`/api/clans/${encodeURIComponent(clanId)}/join`), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || 'Could not join clan.', 'warn');
+          return;
+        }
+        setMyClan(data.clan || null);
+        if (Array.isArray(data.chatHistory)) {
+          setClanChatMessages(data.chatHistory);
+        }
+        if (data.player) {
+          handleUpdateProfile(() => data.player, true);
+        }
+        gameAudio.playGem();
+        showToast(`Joined [${data.clan?.tag}] ${data.clan?.name}!`, 'good');
+        void loadClansData();
+      } catch {
+        showToast('Could not join clan right now.', 'warn');
+      }
+    },
+    [authToken, handleUpdateProfile, loadClansData, offlineSandbox, showToast],
+  );
+
+  const handleLeaveClan = useCallback(async () => {
+    if (!authToken || authToken.startsWith('local_') || offlineSandbox) return;
+    try {
+      const res = await fetch(apiUrl('/api/clans/leave'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.error || 'Could not leave clan.', 'warn');
+        return;
+      }
+      setMyClan(null);
+      setClanChatMessages([]);
+      setChatChannel('world');
+      if (data.player) {
+        handleUpdateProfile(() => data.player, true);
+      }
+      showToast(data.disbanded ? 'Clan disbanded.' : 'Left your clan.', 'info');
+      void loadClansData();
+    } catch {
+      showToast('Could not leave clan right now.', 'warn');
+    }
+  }, [authToken, handleUpdateProfile, loadClansData, offlineSandbox, showToast]);
+
+  const handleManageClan = useCallback(
+    async (payload: {
+      action: 'promote' | 'demote' | 'kick' | 'update_desc';
+      target?: string;
+      description?: string;
+    }) => {
+      if (!authToken || authToken.startsWith('local_') || offlineSandbox) return;
+      try {
+        const res = await fetch(apiUrl('/api/clans/manage'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || 'Clan action failed.', 'warn');
+          return;
+        }
+        if (data.clan) setMyClan(data.clan);
+        showToast('Updated clan!', 'good');
+        void loadClansData();
+      } catch {
+        showToast('Could not update clan right now.', 'warn');
+      }
+    },
+    [authToken, loadClansData, offlineSandbox, showToast],
+  );
+
+  const handleSendClanChat = useCallback(
+    async (text: string) => {
+      const cleaned = text.trim();
+      if (!cleaned) return;
+      if (!authToken || authToken.startsWith('local_') || offlineSandbox) {
+        appendSystemChat('Sign in online and join a clan to use cross-world Clan Chat.');
+        return;
+      }
+      try {
+        const res = await fetch(apiUrl('/api/clans/chat'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({ text: cleaned, world: world?.name }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          appendSystemChat(data.error || 'Could not send clan message.');
+        }
+      } catch {
+        appendSystemChat('Could not send clan message right now.');
+      }
+    },
+    [appendSystemChat, authToken, offlineSandbox, world?.name],
   );
 
   const handleConfigureVending = useCallback(
@@ -1314,11 +1654,24 @@ export default function App() {
 
         if (cmd === 'help' || cmd === '?') {
           const baseCmds =
-            '/warp <world>, /who, /staff, /kick <name>, /msg <name> <text>, /r <text>, /me <action>, /sb <text>, /dance, /wave, /cheer, /laugh, /cry, /afk, /love, /drop [qty], /trash [qty], /gems, /spawn, /clear';
+            '/warp <world>, /clan, /c <clan msg>, /who, /staff, /kick <name>, /msg <name> <text>, /r <text>, /me <action>, /sb <text>, /dance, /wave, /cheer, /laugh, /cry, /afk, /love, /drop [qty], /trash [qty], /gems, /spawn, /clear';
           const modCmds = isMod
             ? ' | Mod: /find <item> [qty], /ban <name> [reason], /unban <name>, /mute <name> [mins], /unmute <name>, /kill <name>'
             : '';
           appendSystemChat(`Commands: ${baseCmds}${modCmds}`);
+          return;
+        }
+        if (cmd === 'clan' || cmd === 'guild' || cmd === 'c') {
+          if (args) {
+            await handleSendClanChat(args);
+          } else {
+            void loadClansData();
+            setActiveModal('clan');
+          }
+          return;
+        }
+        if (cmd === 'color' || cmd === 'skin') {
+          setActiveModal('skin');
           return;
         }
         if (cmd === 'clear') {
@@ -1651,7 +2004,12 @@ export default function App() {
         return;
       }
 
-      // Regular world chat message
+      // Regular chat message (routes to dedicated Clan channel when toggled)
+      if (chatChannel === 'clan' && (myClan || player.clanId)) {
+        await handleSendClanChat(trimmed);
+        return;
+      }
+
       if (offlineSandbox) {
         setChatMessages((prev) => [
           ...prev.slice(-60),
@@ -1687,13 +2045,18 @@ export default function App() {
     [
       appendSystemChat,
       authToken,
+      chatChannel,
       enterWorld,
       flushProfileSync,
       handleDropOrTrash,
       handleRespawn,
+      handleSendClanChat,
       handleUpdateProfile,
       lastWhisperSender,
+      loadClansData,
+      myClan,
       offlineSandbox,
+      player.clanId,
       player.gems,
       player.inventory,
       player.username,
@@ -1783,12 +2146,15 @@ export default function App() {
           setActiveModal('recipes');
         } else if (e.key.toLowerCase() === 'i') {
           setActiveModal('bag');
+        } else if (e.key.toLowerCase() === 'g') {
+          void loadClansData();
+          setActiveModal('clan');
         }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeModal, chatOpen, hotbarItems, itemAction, phase, wrenchTarget]);
+  }, [activeModal, chatOpen, hotbarItems, itemAction, loadClansData, phase, wrenchTarget]);
 
   if (phase === 'TITLE_MENU' || !world) {
     return (
@@ -1827,7 +2193,10 @@ export default function App() {
         chatBubbles={chatBubbles}
         playerPosRef={playerPosRef}
         onPositionBroadcast={handlePositionBroadcast}
-        onWrenchInspect={(target) => setWrenchTarget(target)}
+        onWrenchInspect={(target) => {
+          void loadClansData();
+          setWrenchTarget(target);
+        }}
         onPickupWorldDrop={handlePickupWorldDrop}
         onUpdateProfile={handleUpdateProfile}
         onWorldMutated={handleWorldMutated}
@@ -1901,12 +2270,15 @@ export default function App() {
               </div>
             </div>
 
-            {/* Live World Chat & Commands Overlay */}
+            {/* Live World & Clan Chat Overlay */}
             <ChatOverlay
               messages={chatMessages}
               chatOpen={chatOpen}
               onSetChatOpen={setChatOpen}
               onSendInput={handleChatInput}
+              clanTag={myClan?.tag || player.clanTag}
+              chatChannel={chatChannel}
+              onSetChatChannel={setChatChannel}
               prefillText={chatPrefill}
               onClearPrefill={() => setChatPrefill(null)}
             />
@@ -1926,10 +2298,31 @@ export default function App() {
             </button>
             <button
               type="button"
+              onClick={() => {
+                void loadClansData();
+                setActiveModal('clan');
+              }}
+              className={`px-3 py-1.5 text-xs sm:text-sm font-bold rounded-[3px] cursor-pointer whitespace-nowrap ${
+                myClan || player.clanTag
+                  ? 'bg-cyan-900/90 hover:bg-cyan-800 border-2 border-cyan-500/70 text-cyan-100'
+                  : 'game-btn'
+              }`}
+            >
+              {myClan?.tag || player.clanTag ? `Clan [${myClan?.tag || player.clanTag}]` : 'Clan'}
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveModal('bag')}
               className="game-btn px-3 py-1.5 text-xs sm:text-sm font-bold rounded-[3px] cursor-pointer whitespace-nowrap"
             >
               Bag
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveModal('skin')}
+              className="game-btn px-3 py-1.5 text-xs sm:text-sm font-bold rounded-[3px] cursor-pointer whitespace-nowrap"
+            >
+              Color
             </button>
             <button
               type="button"
@@ -2008,33 +2401,7 @@ export default function App() {
                     {idx === 9 ? '0' : idx + 1}
                   </span>
 
-                  {item.category === 'seed' ? (
-                    <span
-                      className="w-5 h-5 rounded-full border border-black/60"
-                      style={{ backgroundColor: item.color }}
-                    />
-                  ) : item.id === 'fist' ? (
-                    <span className="text-lg leading-none" aria-hidden="true">
-                      ✊
-                    </span>
-                  ) : item.id === 'wrench' ? (
-                    <span className="text-lg leading-none" aria-hidden="true">
-                      🔧
-                    </span>
-                  ) : item.category === 'lock' ? (
-                    <span className="text-base leading-none" aria-hidden="true">
-                      🔒
-                    </span>
-                  ) : item.category === 'vending' ? (
-                    <span className="text-base leading-none" aria-hidden="true">
-                      🏪
-                    </span>
-                  ) : (
-                    <span
-                      className="w-5 h-5 rounded-[2px] border border-black/60"
-                      style={{ backgroundColor: item.color }}
-                    />
-                  )}
+                  <ItemIcon itemId={slot.id} size={28} />
 
                   {item.id !== 'fist' && item.id !== 'wrench' && (
                     <span className="absolute bottom-0.5 right-1 text-[11px] font-mono font-bold tabular-nums text-white pixel-shadow">
@@ -2103,6 +2470,36 @@ export default function App() {
           onSelectItem={setSelectedItemId}
           onToggleWearable={handleToggleWearable}
           onOpenItemAction={(mode, itemId) => setItemAction({ mode, itemId })}
+          onChangeColor={() => setActiveModal('skin')}
+          onClose={() => setActiveModal('none')}
+        />
+      )}
+
+      {activeModal === 'skin' && (
+        <SkinColorModal
+          currentColor={player.skinColor || DEFAULT_SKIN_COLOR}
+          wearables={player.wearables}
+          onSaveColor={handleSaveSkinColor}
+          onClose={() => setActiveModal('none')}
+        />
+      )}
+
+      {activeModal === 'clan' && (
+        <ClanModal
+          player={player}
+          clan={myClan}
+          allClans={allClans}
+          clanChatMessages={clanChatMessages}
+          world={world}
+          isAuthenticated={Boolean(authToken && !authToken.startsWith('local_'))}
+          offlineSandbox={offlineSandbox}
+          onRefreshClans={() => void loadClansData()}
+          onCreateClan={handleCreateClan}
+          onJoinClan={handleJoinClan}
+          onLeaveClan={handleLeaveClan}
+          onManageClan={handleManageClan}
+          onSendClanChat={handleSendClanChat}
+          onToggleWorldClanAccess={handleToggleWorldClanAccess}
           onClose={() => setActiveModal('none')}
         />
       )}
@@ -2113,12 +2510,17 @@ export default function App() {
           target={wrenchTarget}
           world={world}
           player={player}
+          allClans={allClans}
           onUpdateWorldSettings={handleUpdateWorldSettings}
           onWhisperPlayer={(uname) => setChatPrefill(`/msg ${uname} `)}
           onQuickCommand={handleChatInput}
           onConfigureVending={handleConfigureVending}
           onBuyVending={handleBuyVending}
           onSaveSign={handleSaveSign}
+          onOpenSkinColor={() => {
+            setWrenchTarget(null);
+            setActiveModal('skin');
+          }}
           onClose={() => setWrenchTarget(null)}
         />
       )}
@@ -2138,6 +2540,12 @@ export default function App() {
         <PauseModal
           worldName={world.name}
           soundEnabled={soundEnabled}
+          skinColor={player.skinColor}
+          wearables={player.wearables}
+          onChangeColor={() => {
+            setPhase('PLAYING');
+            setActiveModal('skin');
+          }}
           onToggleSound={handleToggleSound}
           onResume={() => setPhase('PLAYING')}
           onRespawn={handleRespawn}

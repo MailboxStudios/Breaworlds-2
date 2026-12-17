@@ -23,8 +23,37 @@ export interface AreaLockEntry {
   y: number;
   owner: string;
   access?: string[];
+  clanAccess?: string[];
   lockId?: string;
   radius?: number;
+}
+
+export type ClanRole = 'leader' | 'officer' | 'member';
+
+export interface ClanMember {
+  username: string;
+  role: ClanRole;
+  joinedAt: string;
+}
+
+export interface ClanData {
+  id: string;
+  tag: string;
+  name: string;
+  leader: string;
+  description: string;
+  members: ClanMember[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ClanSummary {
+  id: string;
+  tag: string;
+  name: string;
+  leader: string;
+  memberCount: number;
+  description: string;
 }
 
 export type VendingCurrency = 'world_lock' | 'titanium_lock';
@@ -53,6 +82,7 @@ export interface WorldData {
   worldLockId?: string | null;
   invisibleLock?: boolean;
   worldAccess?: string[];
+  worldClanAccess?: string[];
   smallLocks: AreaLockEntry[];
   droppedItems?: WorldDropItem[];
   vendingMachines?: Record<string, VendingMachineData>;
@@ -81,6 +111,8 @@ export interface WorldSummary {
 export interface RemotePlayerState {
   id: string;
   username: string;
+  clanTag?: string | null;
+  skinColor?: string;
   x: number;
   y: number;
   facing: 1 | -1;
@@ -96,6 +128,10 @@ export interface PlayerProfile {
   username: string;
   email: string;
   gems: number;
+  skinColor?: string;
+  clanId?: string | null;
+  clanTag?: string | null;
+  clanName?: string | null;
   inventory: Record<string, number>;
   wearables: {
     hat: string | null;
@@ -106,7 +142,7 @@ export interface PlayerProfile {
   createdAt: string;
 }
 
-export type ChatMessageKind = 'chat' | 'system' | 'whisper' | 'emote' | 'sb';
+export type ChatMessageKind = 'chat' | 'system' | 'whisper' | 'emote' | 'sb' | 'clan';
 
 export interface ChatMessage {
   id: string;
@@ -115,6 +151,7 @@ export interface ChatMessage {
   kind: ChatMessageKind;
   world?: string;
   target?: string;
+  clanTag?: string;
   timestamp: number;
 }
 
@@ -128,6 +165,8 @@ export type WrenchTarget =
   | {
       kind: 'player';
       username: string;
+      clanTag?: string | null;
+      skinColor?: string;
       isSelf: boolean;
       wearables: { hat: string | null; wings: string | null; tool: string | null };
     }
@@ -138,6 +177,7 @@ export type WrenchTarget =
       lockId: string;
       owner: string | null;
       access: string[];
+      clanAccess?: string[];
     }
   | {
       kind: 'small_lock';
@@ -147,6 +187,7 @@ export type WrenchTarget =
       radius: number;
       owner: string;
       access: string[];
+      clanAccess?: string[];
     }
   | {
       kind: 'vending';

@@ -1,6 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { findSpliceRecipe, ITEMS } from '../game/items';
 import { gameAudio } from '../game/audio';
+import { drawPixelCharacter } from '../game/characterSprite';
+import { getBgTileCanvas, getTileCanvas } from '../game/tileRenderer';
+import { drawBackWearable, drawHeadAndToolWearables, drawPixelItemIcon } from '../game/wearableRenderer';
 import { isCreatorMod, OverheadBubble, PlayerProfile, RemotePlayerState, WorldData, WrenchTarget } from '../game/types';
 
 interface GameCanvasProps {
@@ -329,10 +332,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
     const resize = () => {
       const rect = container.getBoundingClientRect();
-      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
       canvas.width = Math.max(320, Math.floor(rect.width * dpr));
       canvas.height = Math.max(240, Math.floor(rect.height * dpr));
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.imageSmoothingEnabled = false;
       cachedSkyGrad = null;
     };
 
@@ -456,12 +460,14 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       return Boolean(ITEMS[tileId]?.solid);
     };
 
-    const canEditTile = (w: WorldData, tx: number, ty: number, username: string): boolean => {
+    const canEditTile = (w: WorldData, tx: number, ty: number, username: string, clanId?: string | null): boolean => {
       const lowUser = username.toLowerCase();
+      const lowClan = clanId ? clanId.toLowerCase() : '';
       if (
         w.owner &&
         w.owner.toLowerCase() !== lowUser &&
-        !(w.worldAccess || []).some((n) => n.toLowerCase() === lowUser)
+        !(w.worldAccess || []).some((n) => n.toLowerCase() === lowUser) &&
+        !(lowClan && (w.worldClanAccess || []).some((cid) => cid.toLowerCase() === lowClan))
       ) {
         return false;
       }
@@ -470,6 +476,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         if (
           lock.owner.toLowerCase() !== lowUser &&
           !(lock.access || []).some((n) => n.toLowerCase() === lowUser) &&
+          !(lowClan && (lock.clanAccess || []).some((cid) => cid.toLowerCase() === lowClan)) &&
           Math.abs(lock.x - tx) <= radius &&
           Math.abs(lock.y - ty) <= radius
         ) {
@@ -521,6 +528,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             onWrenchInspectRef.current?.({
               kind: 'player',
               username: rp.username,
+              clanTag: rp.clanTag || null,
+              skinColor: rp.skinColor,
               isSelf: false,
               wearables: rp.wearables,
             });
@@ -531,6 +540,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           onWrenchInspectRef.current?.({
             kind: 'player',
             username: p.username,
+            clanTag: p.clanTag || null,
+            skinColor: p.skinColor,
             isSelf: true,
             wearables: p.wearables,
           });
@@ -544,6 +555,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             lockId: tileId,
             owner: w.owner,
             access: w.worldAccess || [],
+            clanAccess: w.worldClanAccess || [],
           });
           return;
         }
@@ -557,6 +569,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             radius: lock?.radius ?? ITEMS[tileId]?.lockRadius ?? 4,
             owner: lock?.owner || 'Unknown',
             access: lock?.access || [],
+            clanAccess: lock?.clanAccess || [],
           });
           return;
         }
@@ -592,10 +605,12 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           return;
         }
         const lowUser = p.username.toLowerCase();
+        const lowClan = p.clanId ? p.clanId.toLowerCase() : '';
         if (
           w.invisibleLock &&
           ((w.owner && w.owner.toLowerCase() === lowUser) ||
             (w.worldAccess || []).some((n) => n.toLowerCase() === lowUser) ||
+            (lowClan && (w.worldClanAccess || []).some((cid) => cid.toLowerCase() === lowClan)) ||
             isCreatorMod(p.username)) &&
           (!tileId || tileId === 'air' || tileId === 'white_door')
         ) {
@@ -606,6 +621,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             lockId: 'world_lock',
             owner: w.owner,
             access: w.worldAccess || [],
+            clanAccess: w.worldClanAccess || [],
           });
           return;
         }
@@ -630,7 +646,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       const activeItem = ITEMS[activeId] || ITEMS.fist;
 
       // Visitors can interact with Vending Machines, Vending Locks & Signs even in locked worlds!
-      const canEdit = canEditTile(w, tx, ty, p.username);
+      const canEdit = canEditTile(w, tx, ty, p.username, p.clanId);
       if (!canEdit && (tileId === 'vending_machine' || tileId === 'vending_lock')) {
         s.mouseDownLeft = false;
         s.clickLeftQueued = false;
@@ -751,6 +767,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             w.worldLockPos = null;
             w.worldLockId = null;
             w.worldAccess = [];
+            w.worldClanAccess = [];
           } else if (isAreaLockTile) {
             w.smallLocks = w.smallLocks.filter((l) => !(l.x === tx && l.y === ty));
           }
@@ -899,15 +916,18 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           w.worldLockPos = { x: tx, y: ty };
           w.worldLockId = activeItem.id;
           w.worldAccess = [];
+          w.worldClanAccess = [];
           gameAudio.playLock();
           onToastRef.current(`World "${w.name}" claimed with ${activeItem.name}!`, 'good');
         } else if (activeItem.category === 'lock') {
           const lowUser = p.username.toLowerCase();
+          const lowClan = p.clanId ? p.clanId.toLowerCase() : '';
           const newRadius = activeItem.lockRadius ?? 4;
           const overlapsOtherLock = w.smallLocks.some((l) => {
             if (
               l.owner.toLowerCase() === lowUser ||
-              (l.access || []).some((n) => n.toLowerCase() === lowUser)
+              (l.access || []).some((n) => n.toLowerCase() === lowUser) ||
+              (lowClan && (l.clanAccess || []).some((cid) => cid.toLowerCase() === lowClan))
             ) {
               return false;
             }
@@ -1402,25 +1422,181 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       ctx.fillStyle = cachedSkyGrad;
       ctx.fillRect(0, 0, viewW, viewH);
 
-      // Parallax mountains
-      ctx.fillStyle = w.theme === 'winter' ? 'rgba(20, 32, 58, 0.55)' : 'rgba(15, 23, 42, 0.35)';
+      // Parallax celestial body, clouds/aurora & multi-ridge mountains
+      const nowPerf = performance.now();
+      if (w.theme === 'winter') {
+        // Twinkling winter stars
+        ctx.fillStyle = 'rgba(226, 240, 255, 0.72)';
+        for (let i = 0; i < 28; i++) {
+          const sx = ((i * 197 + 43) % Math.max(400, viewW)) - ((s.camX * 0.03) % 240);
+          const sy = (i * 89 + 21) % Math.max(120, viewH * 0.42);
+          const tw = 0.35 + 0.65 * Math.abs(Math.sin(nowPerf * 0.0018 + i));
+          ctx.globalAlpha = tw;
+          ctx.fillRect(((sx % viewW) + viewW) % viewW, sy, i % 4 === 0 ? 2 : 1.5, i % 4 === 0 ? 2 : 1.5);
+        }
+        ctx.globalAlpha = 1;
+
+        // Glowing arctic moon
+        const moonX = viewW * 0.82 - s.camX * 0.02;
+        const moonY = viewH * 0.17;
+        const moonGlow = ctx.createRadialGradient(moonX, moonY, 10, moonX, moonY, 85);
+        moonGlow.addColorStop(0, 'rgba(224, 242, 254, 0.38)');
+        moonGlow.addColorStop(1, 'rgba(224, 242, 254, 0)');
+        ctx.fillStyle = moonGlow;
+        ctx.beginPath();
+        ctx.arc(moonX, moonY, 85, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#f0f9ff';
+        ctx.beginPath();
+        ctx.arc(moonX, moonY, 22, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Subtle northern aurora ribbon
+        ctx.save();
+        const auroraGrad = ctx.createLinearGradient(0, viewH * 0.06, 0, viewH * 0.28);
+        auroraGrad.addColorStop(0, 'rgba(52, 211, 153, 0)');
+        auroraGrad.addColorStop(0.5, 'rgba(56, 189, 248, 0.14)');
+        auroraGrad.addColorStop(1, 'rgba(16, 185, 129, 0)');
+        ctx.fillStyle = auroraGrad;
+        ctx.beginPath();
+        ctx.moveTo(0, viewH * 0.26);
+        for (let ax = 0; ax <= viewW + 80; ax += 80) {
+          const ay = viewH * 0.14 + Math.sin(ax * 0.008 + nowPerf * 0.0007) * 20;
+          ctx.lineTo(ax, ay);
+        }
+        ctx.lineTo(viewW, viewH * 0.3);
+        ctx.lineTo(0, viewH * 0.3);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      } else if (w.theme === 'sky' || w.theme === 'meadow') {
+        const sunX = viewW * 0.78 - s.camX * 0.025;
+        const sunY = viewH * 0.18;
+        const sunGlow = ctx.createRadialGradient(sunX, sunY, 12, sunX, sunY, 110);
+        sunGlow.addColorStop(0, 'rgba(254, 240, 138, 0.55)');
+        sunGlow.addColorStop(0.45, 'rgba(253, 224, 71, 0.18)');
+        sunGlow.addColorStop(1, 'rgba(253, 224, 71, 0)');
+        ctx.fillStyle = sunGlow;
+        ctx.beginPath();
+        ctx.arc(sunX, sunY, 110, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#fef9c3';
+        ctx.beginPath();
+        ctx.arc(sunX, sunY, 24, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Soft layered pixel clouds with highlight & underside shade
+        for (let c = 0; c < 6; c++) {
+          const span = viewW + 280;
+          const cx = Math.round((((c * 260 + nowPerf * 0.008 - s.camX * 0.08) % span) + span) % span - 140);
+          const cy = Math.round(viewH * (0.12 + (c % 3) * 0.08));
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
+          ctx.fillRect(cx + 8, cy - 10, 56, 12);
+          ctx.fillRect(cx + 18, cy - 16, 32, 8);
+          ctx.fillRect(cx, cy, 80, 14);
+          ctx.fillStyle = 'rgba(186, 230, 253, 0.45)';
+          ctx.fillRect(cx + 4, cy + 12, 72, 5);
+        }
+      } else if (w.theme === 'cavern') {
+        // Distant glowing underground crystal spires
+        for (let c = 0; c < 10; c++) {
+          const cx = ((c * 190 - s.camX * 0.09) % (viewW + 180) + (viewW + 180)) % (viewW + 180) - 90;
+          const spireH = 48 + (c % 3) * 20;
+          ctx.fillStyle = c % 2 === 0 ? 'rgba(139, 92, 246, 0.2)' : 'rgba(56, 189, 248, 0.16)';
+          ctx.beginPath();
+          ctx.moveTo(cx, 0);
+          ctx.lineTo(cx + 18, spireH);
+          ctx.lineTo(cx + 36, 0);
+          ctx.closePath();
+          ctx.fill();
+          ctx.fillStyle = c % 2 === 0 ? 'rgba(216, 180, 254, 0.26)' : 'rgba(186, 230, 253, 0.22)';
+          ctx.beginPath();
+          ctx.moveTo(cx + 12, 0);
+          ctx.lineTo(cx + 18, spireH * 0.85);
+          ctx.lineTo(cx + 22, 0);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+
+      // Far parallax mountain range + crisp rim highlight
+      const farShift = (s.camX * 0.09) % 220;
+      ctx.fillStyle =
+        w.theme === 'winter'
+          ? 'rgba(30, 48, 84, 0.68)'
+          : w.theme === 'cavern'
+          ? 'rgba(29, 20, 46, 0.7)'
+          : 'rgba(30, 58, 108, 0.32)';
       ctx.beginPath();
       ctx.moveTo(0, viewH);
-      for (let mx = 0; mx <= viewW + 160; mx += 160) {
-        const peak = viewH * 0.45 + Math.sin(mx * 0.012 + s.camX * 0.0005) * 55;
-        ctx.lineTo(mx - (s.camX * 0.15) % 160, peak);
+      for (let mx = -140; mx <= viewW + 220; mx += 110) {
+        const pxX = mx - farShift;
+        const peak = viewH * 0.44 + Math.sin((mx + s.camX * 0.09) * 0.009) * 48;
+        ctx.lineTo(pxX, peak);
       }
       ctx.lineTo(viewW, viewH);
       ctx.closePath();
       ctx.fill();
 
-      // Fast rectangle snowfall in winter/sky
+      if (w.theme === 'winter') {
+        ctx.strokeStyle = 'rgba(224, 242, 254, 0.32)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        for (let mx = -140; mx <= viewW + 220; mx += 110) {
+          const pxX = mx - farShift;
+          const peak = viewH * 0.44 + Math.sin((mx + s.camX * 0.09) * 0.009) * 48;
+          if (mx === -140) ctx.moveTo(pxX, peak);
+          else ctx.lineTo(pxX, peak);
+        }
+        ctx.stroke();
+      }
+
+      // Closer parallax ridge + winter pine silhouettes
+      const nearShift = (s.camX * 0.18) % 192;
+      ctx.fillStyle =
+        w.theme === 'winter'
+          ? 'rgba(16, 28, 52, 0.78)'
+          : w.theme === 'cavern'
+          ? 'rgba(20, 14, 34, 0.82)'
+          : 'rgba(15, 36, 66, 0.38)';
+      ctx.beginPath();
+      ctx.moveTo(0, viewH);
+      for (let mx = -160; mx <= viewW + 240; mx += 96) {
+        const pxX = mx - nearShift;
+        const peak = viewH * 0.56 + Math.cos((mx + s.camX * 0.18) * 0.013) * 40;
+        ctx.lineTo(pxX, peak);
+      }
+      ctx.lineTo(viewW, viewH);
+      ctx.closePath();
+      ctx.fill();
+
+      if (w.theme === 'winter') {
+        for (let mx = -120; mx <= viewW + 200; mx += 84) {
+          const pxX = Math.round(mx - ((s.camX * 0.22) % 168));
+          const baseY = Math.round(viewH * 0.57 + Math.cos((mx + s.camX * 0.18) * 0.013) * 34);
+          ctx.fillStyle = 'rgba(12, 22, 42, 0.82)';
+          ctx.fillRect(pxX - 10, baseY - 10, 20, 14);
+          ctx.fillRect(pxX - 7, baseY - 22, 14, 12);
+          ctx.fillRect(pxX - 4, baseY - 32, 8, 10);
+          ctx.fillStyle = 'rgba(224, 242, 254, 0.32)';
+          ctx.fillRect(pxX - 4, baseY - 32, 6, 3);
+          ctx.fillRect(pxX - 7, baseY - 22, 8, 2);
+        }
+      }
+
+      // Ambient snowfall / motes
       if (w.theme === 'winter' || w.theme === 'sky') {
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.65)';
         for (let i = 0; i < s.flakes.length; i++) {
           const f = s.flakes[i];
-          const sz = f.r * 1.7;
-          ctx.fillRect(f.x, f.y, sz, sz);
+          const sz = Math.max(2, f.r * 1.75);
+          ctx.fillStyle = i % 3 === 0 ? 'rgba(255, 255, 255, 0.85)' : 'rgba(203, 228, 255, 0.52)';
+          ctx.fillRect(Math.round(f.x), Math.round(f.y), sz, sz);
+        }
+      } else if (w.theme === 'cavern') {
+        for (let i = 0; i < s.flakes.length; i += 2) {
+          const f = s.flakes[i];
+          ctx.fillStyle = i % 4 === 0 ? 'rgba(192, 132, 252, 0.45)' : 'rgba(56, 189, 248, 0.35)';
+          ctx.fillRect(Math.round(f.x), Math.round(f.y), 2.5, 2.5);
         }
       }
 
@@ -1431,28 +1607,44 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       const startRow = Math.max(0, Math.floor(s.camY / TILE_SIZE) - 1);
       const endRow = Math.min(w.height - 1, Math.ceil((s.camY + viewH) / TILE_SIZE) + 1);
 
-      // Draw background walls
+      ctx.imageSmoothingEnabled = false;
+
+      // Draw textured background walls
       for (let ty = startRow; ty <= endRow; ty++) {
         for (let tx = startCol; tx <= endCol; tx++) {
           const bg = w.bgTiles[ty * w.width + tx];
           if (!bg || bg === 'none') continue;
           const x = tx * TILE_SIZE;
           const y = ty * TILE_SIZE;
-          ctx.fillStyle = bg === 'wood_bg' ? 'rgba(92, 58, 33, 0.55)' : 'rgba(62, 42, 28, 0.45)';
-          ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
-          ctx.strokeStyle = 'rgba(0,0,0,0.16)';
-          ctx.strokeRect(x + 0.5, y + 0.5, TILE_SIZE - 1, TILE_SIZE - 1);
+          const bgCanvas = getBgTileCanvas(bg);
+          ctx.drawImage(bgCanvas, x, y, TILE_SIZE, TILE_SIZE);
         }
       }
 
-      // Draw World Lock aura if claimed
+      // Subtle World Lock aura if claimed
       if (w.worldLockPos) {
-        ctx.fillStyle = 'rgba(250, 204, 21, 0.04)';
+        ctx.fillStyle = 'rgba(250, 204, 21, 0.03)';
         ctx.fillRect(0, 0, w.width * TILE_SIZE, w.height * TILE_SIZE);
       }
 
-      // Draw foreground tiles
-      const nowPerf = performance.now();
+      // Subtle cast shadows directly beneath solid blocks
+      ctx.fillStyle = 'rgba(8, 12, 24, 0.22)';
+      for (let ty = Math.max(1, startRow); ty <= endRow; ty++) {
+        for (let tx = startCol; tx <= endCol; tx++) {
+          const tileAbove = w.tiles[(ty - 1) * w.width + tx];
+          const curTile = w.tiles[ty * w.width + tx];
+          if (
+            tileAbove &&
+            tileAbove !== 'air' &&
+            ITEMS[tileAbove]?.solid &&
+            (!curTile || curTile === 'air' || !ITEMS[curTile]?.solid)
+          ) {
+            ctx.fillRect(tx * TILE_SIZE, ty * TILE_SIZE, TILE_SIZE, 5);
+          }
+        }
+      }
+
+      // Draw foreground tiles with pixel-art sprite caching & lighting
       for (let ty = startRow; ty <= endRow; ty++) {
         for (let tx = startCol; tx <= endCol; tx++) {
           const tileId = w.tiles[ty * w.width + tx];
@@ -1464,243 +1656,211 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           const y = ty * TILE_SIZE;
 
           if (tileId === 'white_door') {
+            // Outer stone door threshold & luminous portal interior
             ctx.fillStyle = '#0f172a';
-            ctx.fillRect(x + 6, y + 2, TILE_SIZE - 12, TILE_SIZE - 2);
+            ctx.fillRect(x + 4, y + 1, TILE_SIZE - 8, TILE_SIZE - 1);
+            const doorGlow = ctx.createLinearGradient(x, y + 4, x, y + TILE_SIZE);
+            doorGlow.addColorStop(0, '#38bdf8');
+            doorGlow.addColorStop(0.5, '#1d4ed8');
+            doorGlow.addColorStop(1, '#0f172a');
+            ctx.fillStyle = doorGlow;
+            ctx.fillRect(x + 8, y + 5, TILE_SIZE - 16, TILE_SIZE - 7);
+            ctx.fillStyle = 'rgba(224, 242, 254, 0.45)';
+            ctx.fillRect(x + 10, y + 7, 4, TILE_SIZE - 12);
             ctx.strokeStyle = '#f8fafc';
             ctx.lineWidth = 3;
-            ctx.strokeRect(x + 6, y + 2, TILE_SIZE - 12, TILE_SIZE - 2);
+            ctx.strokeRect(x + 5.5, y + 2.5, TILE_SIZE - 11, TILE_SIZE - 3.5);
             ctx.fillStyle = '#facc15';
-            ctx.beginPath();
-            ctx.arc(x + TILE_SIZE - 11, y + TILE_SIZE / 2, 2.2, 0, Math.PI * 2);
-            ctx.fill();
+            ctx.fillRect(x + TILE_SIZE - 13, y + 17, 4, 4);
             continue;
           }
 
           if (tileId === 'lava_block') {
-            const pulse = Math.sin(nowPerf * 0.006 + tx) * 3;
-            ctx.fillStyle = '#dc2626';
+            const pulse = Math.sin(nowPerf * 0.006 + tx * 0.8) * 2.5;
+            const lavaGrad = ctx.createLinearGradient(x, y + 4, x, y + TILE_SIZE);
+            lavaGrad.addColorStop(0, '#f97316');
+            lavaGrad.addColorStop(0.45, '#dc2626');
+            lavaGrad.addColorStop(1, '#7f1d1d');
+            ctx.fillStyle = lavaGrad;
             ctx.fillRect(x, y + 4, TILE_SIZE, TILE_SIZE - 4);
             ctx.fillStyle = '#fb923c';
-            ctx.fillRect(x, y + 4 + pulse * 0.4, TILE_SIZE, 8);
-            ctx.fillStyle = '#fde047';
-            ctx.fillRect(x + 6, y + 7, 8, 3);
+            ctx.fillRect(x, y + 4 + pulse * 0.35, TILE_SIZE, 6);
+            ctx.fillStyle = '#fef08a';
+            ctx.fillRect(x + 6 + Math.sin(nowPerf * 0.004 + tx) * 4, y + 7, 8, 3);
+            ctx.fillRect(x + 22, y + 18, 6, 3);
+            ctx.fillStyle = 'rgba(251, 146, 60, 0.16)';
+            ctx.fillRect(x, y - 6, TILE_SIZE, 10);
             continue;
           }
 
           if (tileId === 'water_block') {
-            const wave = Math.sin(nowPerf * 0.004 + tx) * 2;
-            ctx.fillStyle = 'rgba(14, 165, 233, 0.58)';
-            ctx.fillRect(x, y + 2, TILE_SIZE, TILE_SIZE - 2);
-            ctx.fillStyle = 'rgba(186, 230, 253, 0.55)';
-            ctx.fillRect(x, y + 2 + wave * 0.5, TILE_SIZE, 4);
-            continue;
-          }
-
-          if (tileId === 'spikes_block') {
-            ctx.fillStyle = '#94a3b8';
-            ctx.strokeStyle = '#0f172a';
-            ctx.lineWidth = 1.5;
-            for (let sp = 0; sp < 3; sp++) {
-              const sx = x + sp * 12;
-              ctx.beginPath();
-              ctx.moveTo(sx + 1, y + TILE_SIZE);
-              ctx.lineTo(sx + 6, y + 12);
-              ctx.lineTo(sx + 11, y + TILE_SIZE);
-              ctx.closePath();
-              ctx.fill();
-              ctx.stroke();
+            const wave = Math.sin(nowPerf * 0.0045 + tx * 0.9) * 2;
+            const airAbove = ty > 0 && w.tiles[(ty - 1) * w.width + tx] === 'air';
+            const topY = airAbove ? y + 3 + wave * 0.45 : y;
+            ctx.fillStyle = 'rgba(14, 165, 233, 0.56)';
+            ctx.fillRect(x, topY, TILE_SIZE, TILE_SIZE - (topY - y));
+            if (airAbove) {
+              ctx.fillStyle = 'rgba(224, 242, 254, 0.72)';
+              ctx.fillRect(x, topY, TILE_SIZE, 4);
             }
-            continue;
-          }
-
-          if (tileId === 'wood_platform') {
-            ctx.fillStyle = item.color;
-            ctx.fillRect(x, y, TILE_SIZE, 10);
-            ctx.fillStyle = item.accentColor;
-            ctx.fillRect(x, y + 8, TILE_SIZE, 3);
-            ctx.strokeStyle = '#0f172a';
-            ctx.lineWidth = 1;
-            ctx.strokeRect(x + 0.5, y + 0.5, TILE_SIZE - 1, 10);
-            continue;
-          }
-
-          if (tileId === 'bouncy_shroom') {
-            ctx.fillStyle = '#e2e8f0';
-            ctx.fillRect(x + 12, y + 18, 12, 18);
-            ctx.fillStyle = item.color;
-            ctx.fillRect(x + 2, y + 8, TILE_SIZE - 4, 13);
-            ctx.fillStyle = item.accentColor;
-            ctx.fillRect(x + 6, y + 10, 6, 4);
-            ctx.fillRect(x + 20, y + 11, 5, 4);
-            ctx.strokeStyle = '#0f172a';
-            ctx.strokeRect(x + 2, y + 8, TILE_SIZE - 4, 13);
+            ctx.fillStyle = 'rgba(125, 211, 252, 0.25)';
+            ctx.fillRect(x + 6, y + 14, 10, 2);
+            ctx.fillRect(x + 18, y + 24, 10, 2);
             continue;
           }
 
           if (tileId === 'torch_block') {
-            const flicker = Math.sin(nowPerf * 0.015 + tx) * 2;
-            ctx.fillStyle = '#78350f';
+            const flicker = Math.sin(nowPerf * 0.016 + tx * 1.7) * 2;
+            const glowR = 36 + flicker * 2;
+            const tGlow = ctx.createRadialGradient(x + 18, y + 11, 3, x + 18, y + 11, glowR);
+            tGlow.addColorStop(0, 'rgba(251, 191, 36, 0.36)');
+            tGlow.addColorStop(0.5, 'rgba(249, 115, 22, 0.14)');
+            tGlow.addColorStop(1, 'rgba(249, 115, 22, 0)');
+            ctx.fillStyle = tGlow;
+            ctx.beginPath();
+            ctx.arc(x + 18, y + 11, glowR, 0, Math.PI * 2);
+            ctx.fill();
+
+            // Wooden bracket & shaft
+            ctx.fillStyle = '#5c3416';
             ctx.fillRect(x + 15, y + 14, 6, 20);
-            ctx.fillStyle = '#f97316';
-            ctx.beginPath();
-            ctx.arc(x + 18, y + 11 + flicker * 0.3, 6, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.fillStyle = '#fef08a';
-            ctx.beginPath();
-            ctx.arc(x + 18, y + 11 + flicker * 0.3, 3, 0, Math.PI * 2);
-            ctx.fill();
+            ctx.fillStyle = '#92400e';
+            ctx.fillRect(x + 16, y + 15, 2, 18);
+            ctx.fillStyle = '#475569';
+            ctx.fillRect(x + 14, y + 13, 8, 3);
+            // Multi-layer pixel flame
+            ctx.fillStyle = '#ea580c';
+            ctx.fillRect(x + 13, y + 6 + flicker * 0.25, 10, 8);
+            ctx.fillStyle = '#facc15';
+            ctx.fillRect(x + 15, y + 4 + flicker * 0.35, 6, 8);
+            ctx.fillStyle = '#fefce8';
+            ctx.fillRect(x + 16.5, y + 7 + flicker * 0.2, 3, 4);
             continue;
           }
 
-          if (tileId === 'sign_block') {
-            ctx.fillStyle = '#78350f';
-            ctx.fillRect(x + 16, y + 20, 4, 16);
-            ctx.fillStyle = item.color;
-            ctx.fillRect(x + 4, y + 6, TILE_SIZE - 8, 16);
-            ctx.strokeStyle = '#0f172a';
-            ctx.strokeRect(x + 4, y + 6, TILE_SIZE - 8, 16);
-            ctx.fillStyle = item.accentColor;
-            ctx.fillRect(x + 8, y + 10, TILE_SIZE - 16, 2);
-            ctx.fillRect(x + 8, y + 15, TILE_SIZE - 18, 2);
+          if (tileId === 'neon_block') {
+            const pulse = 0.72 + Math.sin(nowPerf * 0.005 + tx + ty) * 0.28;
+            ctx.fillStyle = '#0f172a';
+            ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
+            ctx.fillStyle = `rgba(6, 182, 212, ${0.22 * pulse})`;
+            ctx.fillRect(x - 3, y - 3, TILE_SIZE + 6, TILE_SIZE + 6);
+            ctx.strokeStyle = '#22d3ee';
+            ctx.lineWidth = 3;
+            ctx.strokeRect(x + 3.5, y + 3.5, TILE_SIZE - 7, TILE_SIZE - 7);
+            ctx.fillStyle = '#f472b6';
+            ctx.fillRect(x + 11, y + 11, TILE_SIZE - 22, TILE_SIZE - 22);
+            ctx.fillStyle = '#fdf2f8';
+            ctx.fillRect(x + 14, y + 14, 4, 4);
             continue;
           }
 
           if (tileId === 'vending_machine') {
             const vend = w.vendingMachines?.[`${tx},${ty}`];
             ctx.fillStyle = '#1e3a8a';
-            ctx.fillRect(x + 3, y + 2, TILE_SIZE - 6, TILE_SIZE - 2);
+            ctx.fillRect(x + 2, y + 1, TILE_SIZE - 4, TILE_SIZE - 1);
+            ctx.fillStyle = '#2563eb';
+            ctx.fillRect(x + 4, y + 3, TILE_SIZE - 10, TILE_SIZE - 5);
             ctx.strokeStyle = '#0f172a';
             ctx.lineWidth = 2;
-            ctx.strokeRect(x + 3, y + 2, TILE_SIZE - 6, TILE_SIZE - 2);
-            ctx.fillStyle = '#38bdf8';
-            ctx.fillRect(x + 7, y + 6, TILE_SIZE - 14, 14);
+            ctx.strokeRect(x + 2, y + 1, TILE_SIZE - 4, TILE_SIZE - 1);
+            ctx.fillStyle = '#0ea5e9';
+            ctx.fillRect(x + 6, y + 5, TILE_SIZE - 12, 16);
+            ctx.fillStyle = '#bae6fd';
+            ctx.fillRect(x + 7, y + 6, 3, 12);
             if (vend?.itemId && ITEMS[vend.itemId] && vend.stock > 0) {
-              ctx.fillStyle = ITEMS[vend.itemId].color;
-              ctx.fillRect(x + 13, y + 8, 10, 10);
+              ctx.save();
+              ctx.translate(x + 11, y + 6);
+              drawPixelItemIcon(ctx, vend.itemId, 14);
+              ctx.restore();
             }
             ctx.fillStyle = '#facc15';
-            ctx.fillRect(x + 8, y + 24, 10, 4);
+            ctx.fillRect(x + 7, y + 25, 10, 4);
             ctx.fillStyle = '#0f172a';
-            ctx.fillRect(x + 21, y + 23, 6, 7);
+            ctx.fillRect(x + 20, y + 24, 8, 7);
             continue;
           }
 
           if (
-            tileId === 'world_lock' ||
-            tileId === 'titanium_lock' ||
             tileId === 'small_lock' ||
             tileId === 'medium_lock' ||
             tileId === 'huge_lock' ||
             tileId === 'vending_lock'
           ) {
-            if (tileId !== 'world_lock' && tileId !== 'titanium_lock') {
-              const lockEntry = w.smallLocks.find((l) => l.x === tx && l.y === ty);
-              const r = lockEntry?.radius ?? item.lockRadius ?? 4;
-              const span = r * 2 + 1;
-              ctx.strokeStyle =
-                tileId === 'huge_lock'
-                  ? 'rgba(168, 85, 247, 0.35)'
-                  : tileId === 'medium_lock'
-                  ? 'rgba(52, 211, 153, 0.35)'
-                  : tileId === 'vending_lock'
-                  ? 'rgba(251, 191, 36, 0.45)'
-                  : 'rgba(148, 163, 184, 0.35)';
-              ctx.lineWidth = 1.5;
-              ctx.strokeRect((tx - r) * TILE_SIZE, (ty - r) * TILE_SIZE, span * TILE_SIZE, span * TILE_SIZE);
-            }
-            ctx.fillStyle = item.color;
-            ctx.strokeStyle = '#111827';
-            ctx.lineWidth = 2;
-            ctx.beginPath();
-            ctx.arc(x + TILE_SIZE / 2, y + 13, 8, Math.PI, 0);
-            ctx.stroke();
-            ctx.fillRect(x + 7, y + 13, TILE_SIZE - 14, TILE_SIZE - 16);
-            ctx.strokeRect(x + 7, y + 13, TILE_SIZE - 14, TILE_SIZE - 16);
-            ctx.fillStyle = item.accentColor;
-            ctx.fillRect(x + 15, y + 18, 6, 8);
-            continue;
+            const lockEntry = w.smallLocks.find((l) => l.x === tx && l.y === ty);
+            const r = lockEntry?.radius ?? item.lockRadius ?? 4;
+            const span = r * 2 + 1;
+            ctx.strokeStyle =
+              tileId === 'huge_lock'
+                ? 'rgba(168, 85, 247, 0.35)'
+                : tileId === 'medium_lock'
+                ? 'rgba(52, 211, 153, 0.35)'
+                : tileId === 'vending_lock'
+                ? 'rgba(251, 191, 36, 0.45)'
+                : 'rgba(148, 163, 184, 0.35)';
+            ctx.lineWidth = 1.5;
+            ctx.strokeRect((tx - r) * TILE_SIZE, (ty - r) * TILE_SIZE, span * TILE_SIZE, span * TILE_SIZE);
           }
 
-          // Standard blocks & Rainbow animation
+          if (tileId === 'world_lock' || tileId === 'titanium_lock') {
+            const pulse = 0.3 + 0.18 * Math.sin(nowPerf * 0.004);
+            const aura = ctx.createRadialGradient(x + 18, y + 18, 6, x + 18, y + 18, 34);
+            aura.addColorStop(
+              0,
+              tileId === 'titanium_lock'
+                ? `rgba(34, 211, 238, ${pulse})`
+                : `rgba(250, 204, 21, ${pulse})`,
+            );
+            aura.addColorStop(1, 'rgba(0, 0, 0, 0)');
+            ctx.fillStyle = aura;
+            ctx.beginPath();
+            ctx.arc(x + 18, y + 18, 34, 0, Math.PI * 2);
+            ctx.fill();
+          }
+
           if (tileId === 'rainbow_block') {
             const hue = Math.floor((nowPerf * 0.08 + tx * 18 + ty * 12) % 360);
-            ctx.fillStyle = `hsl(${hue}, 82%, 58%)`;
+            ctx.fillStyle = `hsl(${hue}, 84%, 56%)`;
+            ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
+            ctx.fillStyle = `hsla(${(hue + 24) % 360}, 92%, 78%, 0.7)`;
+            ctx.fillRect(x + 2, y + 2, TILE_SIZE - 4, 4);
+            ctx.fillRect(x + 2, y + 2, 4, TILE_SIZE - 4);
+            ctx.strokeStyle = 'rgba(15, 23, 42, 0.55)';
+            ctx.lineWidth = 1.5;
+            ctx.strokeRect(x + 0.75, y + 0.75, TILE_SIZE - 1.5, TILE_SIZE - 1.5);
           } else {
-            ctx.fillStyle = item.color;
-          }
-          ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
-
-          // Top cap / pattern
-          if (tileId === 'dirt_block' || tileId === 'snow_block') {
             const airAbove = ty > 0 && w.tiles[(ty - 1) * w.width + tx] === 'air';
-            if (airAbove) {
-              ctx.fillStyle = item.accentColor;
-              ctx.fillRect(x, y, TILE_SIZE, 8);
-            }
-          } else if (tileId === 'wood_block') {
-            ctx.fillStyle = item.accentColor;
-            ctx.fillRect(x, y + 11, TILE_SIZE, 2);
-            ctx.fillRect(x, y + 24, TILE_SIZE, 2);
-          } else if (tileId === 'brick_block') {
-            ctx.fillStyle = item.accentColor;
-            ctx.fillRect(x, y + 17, TILE_SIZE, 2);
-            ctx.fillRect(x + 17, y, 2, 18);
-            ctx.fillRect(x + 8, y + 18, 2, 18);
-          } else if (tileId === 'glass_block') {
-            ctx.fillStyle = 'rgba(255,255,255,0.45)';
-            ctx.fillRect(x + 4, y + 4, 8, 2);
-            ctx.fillRect(x + 4, y + 6, 2, 8);
-          } else if (
-            tileId === 'gold_block' ||
-            tileId === 'ice_block' ||
-            tileId === 'emerald_block' ||
-            tileId === 'diamond_block' ||
-            tileId === 'neon_block'
-          ) {
-            ctx.fillStyle = item.accentColor;
-            ctx.fillRect(x + 5, y + 5, 10, 5);
-            if (tileId === 'neon_block') {
-              ctx.strokeStyle = item.accentColor;
-              ctx.strokeRect(x + 3, y + 3, TILE_SIZE - 6, TILE_SIZE - 6);
-            }
-          } else if (tileId === 'chest_block') {
-            ctx.fillStyle = item.accentColor;
-            ctx.fillRect(x, y + 14, TILE_SIZE, 4);
-            ctx.fillRect(x + 15, y + 12, 6, 8);
-          } else if (tileId === 'rock_block' || tileId === 'obsidian_block' || tileId === 'marble_block') {
-            ctx.fillStyle = item.accentColor;
-            ctx.fillRect(x + 6, y + 8, 7, 5);
-            ctx.fillRect(x + 20, y + 20, 8, 6);
+            const sprite = getTileCanvas(tileId, item, airAbove);
+            ctx.drawImage(sprite, x, y, TILE_SIZE, TILE_SIZE);
           }
 
-          ctx.strokeStyle = 'rgba(15, 23, 42, 0.45)';
-          ctx.lineWidth = 1;
-          ctx.strokeRect(x + 0.5, y + 0.5, TILE_SIZE - 1, TILE_SIZE - 1);
-
-          // Hit flash & damage cracks
+          // Hit flash & progressive damage cracks
           const dmg = s.damageMap.get(`${tx},${ty}`);
           if (dmg) {
             if (dmg.flashUntil > nowPerf) {
-              ctx.fillStyle = 'rgba(255,255,255,0.45)';
+              ctx.fillStyle = 'rgba(255,255,255,0.48)';
               ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
             }
             const pct = dmg.hits / Math.max(1, item.hardness);
-            ctx.strokeStyle = 'rgba(15, 23, 42, 0.85)';
+            ctx.strokeStyle = 'rgba(15, 23, 42, 0.88)';
             ctx.lineWidth = 2;
             ctx.beginPath();
-            ctx.moveTo(x + 6, y + 6);
+            ctx.moveTo(x + 7, y + 7);
             ctx.lineTo(x + 18, y + 16);
-            if (pct > 0.45) {
+            if (pct > 0.35) {
               ctx.lineTo(x + 28, y + 10);
               ctx.moveTo(x + 18, y + 16);
-              ctx.lineTo(x + 14, y + 30);
+              ctx.lineTo(x + 13, y + 29);
+            }
+            if (pct > 0.65) {
+              ctx.moveTo(x + 18, y + 16);
+              ctx.lineTo(x + 29, y + 27);
             }
             ctx.stroke();
           }
         }
       }
 
-      // Draw planted Trees
+      // Draw planted Trees with layered pixel canopy & bark shading
       const nowEpoch = Date.now();
       for (const tree of w.trees) {
         if (tree.x < startCol - 1 || tree.x > endCol + 1) continue;
@@ -1712,42 +1872,65 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         const sway = Math.sin(nowPerf * 0.003 + tree.x) * (progress * 2);
 
         if (progress < 0.35) {
-          // Tiny sapling
+          ctx.fillStyle = '#5c3416';
+          ctx.fillRect(tx + 16, ty + 24, 4, 12);
           ctx.fillStyle = seedItem.color;
-          ctx.fillRect(tx + 15, ty + 24, 6, 12);
-          ctx.fillStyle = seedItem.accentColor;
           ctx.beginPath();
           ctx.arc(tx + 18 + sway, ty + 22, 6, 0, Math.PI * 2);
           ctx.fill();
+          ctx.fillStyle = seedItem.accentColor;
+          ctx.fillRect(tx + 15 + sway, ty + 18, 4, 4);
         } else {
-          // Trunk + canopy
           const trunkH = 14 + progress * 14;
-          ctx.fillStyle = '#7c4e2d';
-          ctx.fillRect(tx + 14, ty + TILE_SIZE - trunkH, 8, trunkH);
+          const trunkTop = ty + TILE_SIZE - trunkH;
+          // Ground root shadow
+          ctx.fillStyle = 'rgba(0,0,0,0.22)';
+          ctx.fillRect(tx + 11, ty + TILE_SIZE - 3, 14, 3);
+          // Shaded trunk
+          ctx.fillStyle = '#6b3e1f';
+          ctx.fillRect(tx + 14, trunkTop, 8, trunkH);
+          ctx.fillStyle = '#8b532b';
+          ctx.fillRect(tx + 15, trunkTop, 3, trunkH);
+
           const radius = 10 + progress * 7;
+          const cx = tx + 18 + sway;
+          const cy = trunkTop;
+
+          // Canopy shadow silhouette + outline
+          ctx.fillStyle = '#0f172a';
+          ctx.beginPath();
+          ctx.arc(cx, cy, radius + 1.5, 0, Math.PI * 2);
+          ctx.fill();
+
           ctx.fillStyle = seedItem.color;
           ctx.beginPath();
-          ctx.arc(tx + 18 + sway, ty + TILE_SIZE - trunkH, radius, 0, Math.PI * 2);
+          ctx.arc(cx, cy, radius, 0, Math.PI * 2);
           ctx.fill();
-          ctx.strokeStyle = '#0f172a';
-          ctx.lineWidth = 1.5;
-          ctx.stroke();
 
-          // Ripe fruit / block buds
+          // Upper highlight foliage tuft
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+          ctx.beginPath();
+          ctx.arc(cx - radius * 0.28, cy - radius * 0.28, radius * 0.55, 0, Math.PI * 2);
+          ctx.fill();
+
           if (progress >= 1) {
             ctx.fillStyle = seedItem.accentColor;
-            ctx.fillRect(tx + 11 + sway, ty + TILE_SIZE - trunkH - 6, 6, 6);
-            ctx.fillRect(tx + 20 + sway, ty + TILE_SIZE - trunkH + 1, 6, 6);
-            // Sparkle indicator
-            if (Math.floor(nowPerf / 350 + tree.x) % 2 === 0) {
+            ctx.fillRect(cx - 7, cy - 6, 6, 6);
+            ctx.fillRect(cx + 2, cy + 1, 6, 6);
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(cx - 6, cy - 5, 2, 2);
+            ctx.fillRect(cx + 3, cy + 2, 2, 2);
+
+            if (Math.floor(nowPerf / 320 + tree.x) % 2 === 0) {
               ctx.fillStyle = '#fef08a';
-              ctx.fillRect(tx + 16 + sway, ty + TILE_SIZE - trunkH - radius - 5, 4, 4);
+              ctx.fillRect(cx - 1, cy - radius - 6, 3, 7);
+              ctx.fillRect(cx - 3, cy - radius - 4, 7, 3);
             }
           }
         }
       }
 
-      // Draw dropped Gems & Items
+      // Draw dropped Gems & Items with crisp facets and textures
       for (const d of s.drops) {
         const bob = Math.sin(nowPerf * 0.008 + d.id) * 2.5;
         if (d.kind === 'gem') {
@@ -1759,9 +1942,18 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               : d.gemValue >= 2
               ? '#a855f7'
               : '#10b981';
+          const glintColor =
+            d.gemValue >= 10
+              ? '#e0f2fe'
+              : d.gemValue >= 5
+              ? '#ffe4e6'
+              : d.gemValue >= 2
+              ? '#f3e8ff'
+              : '#d1fae5';
+
           ctx.fillStyle = gemColor;
           ctx.strokeStyle = '#0f172a';
-          ctx.lineWidth = 1.5;
+          ctx.lineWidth = 1.6;
           ctx.beginPath();
           ctx.moveTo(d.x, d.y - 8 + bob);
           ctx.lineTo(d.x + 7, d.y + bob);
@@ -1770,20 +1962,19 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           ctx.closePath();
           ctx.fill();
           ctx.stroke();
+
+          ctx.fillStyle = glintColor;
+          ctx.beginPath();
+          ctx.moveTo(d.x, d.y - 6 + bob);
+          ctx.lineTo(d.x - 4, d.y + bob);
+          ctx.lineTo(d.x, d.y - 1 + bob);
+          ctx.closePath();
+          ctx.fill();
         } else if (d.itemId && ITEMS[d.itemId]) {
-          const it = ITEMS[d.itemId];
-          ctx.fillStyle = it.color;
-          ctx.strokeStyle = '#0f172a';
-          ctx.lineWidth = 1.5;
-          if (it.category === 'seed') {
-            ctx.beginPath();
-            ctx.arc(d.x, d.y + bob, 6, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.stroke();
-          } else {
-            ctx.fillRect(d.x - 7, d.y - 7 + bob, 14, 14);
-            ctx.strokeRect(d.x - 7, d.y - 7 + bob, 14, 14);
-          }
+          ctx.save();
+          ctx.translate(Math.round(d.x - 9), Math.round(d.y - 9 + bob));
+          drawPixelItemIcon(ctx, d.itemId, 18);
+          ctx.restore();
         }
       }
 
@@ -1791,28 +1982,19 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       if (Array.isArray(w.droppedItems)) {
         for (let idx = 0; idx < w.droppedItems.length; idx++) {
           const wd = w.droppedItems[idx];
-          const it = ITEMS[wd.itemId];
-          if (!it) continue;
+          if (!ITEMS[wd.itemId]) continue;
           const bob = Math.sin(nowPerf * 0.007 + idx) * 2.5;
-          ctx.fillStyle = it.color;
-          ctx.strokeStyle = '#0f172a';
-          ctx.lineWidth = 1.5;
-          if (it.category === 'seed') {
-            ctx.beginPath();
-            ctx.arc(wd.x, wd.y + bob, 7, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.stroke();
-          } else {
-            ctx.fillRect(wd.x - 8, wd.y - 8 + bob, 16, 16);
-            ctx.strokeRect(wd.x - 8, wd.y - 8 + bob, 16, 16);
-          }
+          ctx.save();
+          ctx.translate(Math.round(wd.x - 10), Math.round(wd.y - 10 + bob));
+          drawPixelItemIcon(ctx, wd.itemId, 20);
+          ctx.restore();
           if (wd.count > 1) {
             ctx.font = '700 10px JetBrains Mono, monospace';
             ctx.textAlign = 'center';
             ctx.fillStyle = '#0f172a';
-            ctx.fillText(`${wd.count}`, wd.x + 1, wd.y - 11 + bob);
+            ctx.fillText(`${wd.count}`, wd.x + 1, wd.y - 12 + bob);
             ctx.fillStyle = '#fef08a';
-            ctx.fillText(`${wd.count}`, wd.x, wd.y - 12 + bob);
+            ctx.fillText(`${wd.count}`, wd.x, wd.y - 13 + bob);
           }
         }
       }
@@ -1871,44 +2053,12 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         ctx.strokeRect(hoverTx * TILE_SIZE + 1, hoverTy * TILE_SIZE + 1, TILE_SIZE - 2, TILE_SIZE - 2);
       }
 
-      // Helper for rendering all Wings, Jetpacks, Hats, and Tools cleanly on any character
+      // Helper for rendering all Wings, Jetpacks, Hats, and Tools cleanly via shared pixel renderer
       const drawBackGear = (
         wearables: { hat: string | null; wings: string | null; tool: string | null },
         facing: 1 | -1,
       ) => {
-        if (!wearables.wings) return;
-        const wItem = ITEMS[wearables.wings];
-        if (!wItem) return;
-        ctx.strokeStyle = '#0f172a';
-        ctx.lineWidth = 1.5;
-
-        if (wItem.wingStyle === 'jetpack') {
-          ctx.fillStyle = wItem.color;
-          ctx.fillRect(-facing * 12 - 4, -24, 9, 15);
-          ctx.strokeRect(-facing * 12 - 4, -24, 9, 15);
-          ctx.fillStyle = wItem.accentColor;
-          ctx.fillRect(-facing * 12 - 3, -21, 7, 4);
-          const flame = 4 + Math.sin(nowPerf * 0.03) * 2.5;
-          ctx.fillStyle = wItem.id === 'neon_jetpack' ? '#22d3ee' : '#fb923c';
-          ctx.fillRect(-facing * 12 - 2, -9, 5, flame);
-        } else {
-          const flap = Math.sin(nowPerf * 0.012) * 4.5;
-          ctx.fillStyle = wItem.color;
-          ctx.beginPath();
-          ctx.moveTo(-facing * 4, -22);
-          ctx.lineTo(-facing * 22, -33 + flap);
-          ctx.lineTo(-facing * 18, -13 + flap * 0.5);
-          ctx.closePath();
-          ctx.fill();
-          ctx.stroke();
-          ctx.fillStyle = wItem.accentColor;
-          ctx.beginPath();
-          ctx.moveTo(-facing * 5, -21);
-          ctx.lineTo(-facing * 16, -27 + flap * 0.8);
-          ctx.lineTo(-facing * 14, -17 + flap * 0.4);
-          ctx.closePath();
-          ctx.fill();
-        }
+        drawBackWearable(ctx, wearables.wings, facing, nowPerf);
       };
 
       const drawHeadAndTool = (
@@ -1916,65 +2066,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         facing: 1 | -1,
         punchExtend: number,
       ) => {
-        if (wearables.hat && ITEMS[wearables.hat]) {
-          const hItem = ITEMS[wearables.hat];
-          ctx.strokeStyle = '#0f172a';
-          ctx.lineWidth = 1.5;
-          if (hItem.id === 'winter_crown' || hItem.id === 'crown_gold') {
-            ctx.fillStyle = hItem.color;
-            ctx.beginPath();
-            ctx.moveTo(-9, -34);
-            ctx.lineTo(-9, -42);
-            ctx.lineTo(-3, -37);
-            ctx.lineTo(0, -44);
-            ctx.lineTo(3, -37);
-            ctx.lineTo(9, -42);
-            ctx.lineTo(9, -34);
-            ctx.closePath();
-            ctx.fill();
-            ctx.stroke();
-          } else if (hItem.id === 'top_hat') {
-            ctx.fillStyle = hItem.color;
-            ctx.fillRect(-11, -37, 22, 3);
-            ctx.fillRect(-7, -47, 14, 10);
-            ctx.strokeRect(-7, -47, 14, 10);
-            ctx.fillStyle = hItem.accentColor;
-            ctx.fillRect(-7, -39, 14, 2);
-          } else if (hItem.id === 'wizard_hat') {
-            ctx.fillStyle = hItem.color;
-            ctx.fillRect(-12, -36, 24, 3);
-            ctx.beginPath();
-            ctx.moveTo(-8, -36);
-            ctx.lineTo(0, -50);
-            ctx.lineTo(8, -36);
-            ctx.closePath();
-            ctx.fill();
-            ctx.stroke();
-          } else if (hItem.id === 'santa_hat') {
-            ctx.fillStyle = hItem.color;
-            ctx.fillRect(-9, -41, 18, 7);
-            ctx.strokeRect(-9, -41, 18, 7);
-            ctx.fillStyle = hItem.accentColor;
-            ctx.fillRect(-10, -36, 20, 3);
-          } else if (hItem.id === 'ninja_hood') {
-            ctx.fillStyle = hItem.color;
-            ctx.fillRect(-9, -35, 18, 4);
-            ctx.fillStyle = hItem.accentColor;
-            ctx.fillRect(-9, -33, 18, 2);
-          } else if (hItem.id === 'cyber_visor') {
-            ctx.fillStyle = hItem.color;
-            ctx.fillRect(-8 + facing * 2, -31, 16, 5);
-            ctx.strokeRect(-8 + facing * 2, -31, 16, 5);
-          }
-        }
-
-        if (wearables.tool && ITEMS[wearables.tool]) {
-          const tItem = ITEMS[wearables.tool];
-          ctx.fillStyle = tItem.accentColor;
-          ctx.fillRect(facing * 10 + punchExtend, -27, 3, 14);
-          ctx.fillStyle = tItem.color;
-          ctx.fillRect(facing * 7 + punchExtend, -29, 10, 4);
-        }
+        drawHeadAndToolWearables(ctx, wearables, facing, punchExtend);
       };
 
       const drawPlayerTag = (
@@ -1982,9 +2074,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         topY: number,
         username: string,
         fallbackColor: string,
+        clanTag?: string | null,
       ) => {
         const mod = isCreatorMod(username);
-        const label = username;
+        const label = clanTag ? `[${clanTag}] ${username}` : username;
         ctx.font = '600 12px Fredoka, Inter, sans-serif';
         ctx.textAlign = 'center';
         ctx.fillStyle = 'rgba(0, 0, 0, 0.78)';
@@ -2015,36 +2108,23 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         remoteLerp.set(rp.id, cur);
 
         ctx.save();
-        ctx.translate(cur.x + s.w / 2, cur.y + s.h);
+        ctx.translate(Math.round(cur.x + s.w / 2), Math.round(cur.y + s.h));
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.25)';
+        ctx.beginPath();
+        ctx.ellipse(0, 0, 12, 3.5, 0, 0, Math.PI * 2);
+        ctx.fill();
         drawBackGear(rp.wearables, rp.facing);
 
-        ctx.fillStyle = '#334155';
-        ctx.fillRect(-8, -9, 6, 9);
-        ctx.fillRect(2, -9, 6, 9);
-
-        ctx.fillStyle = '#10b981';
-        ctx.fillRect(-9, -22, 18, 14);
-        ctx.strokeStyle = '#0f172a';
-        ctx.lineWidth = 1.5;
-        ctx.strokeRect(-9, -22, 18, 14);
-
-        ctx.fillStyle = '#fbd3b6';
-        ctx.fillRect(-9, -34, 18, 13);
-        ctx.strokeRect(-9, -34, 18, 13);
-
-        const rEyeOffset = rp.facing * 3;
-        ctx.fillStyle = '#0f172a';
-        ctx.fillRect(-3 + rEyeOffset, -30, 3, 4);
-        ctx.fillRect(3 + rEyeOffset, -30, 3, 4);
-
-        ctx.fillStyle = '#fbd3b6';
-        ctx.fillRect(rp.facing * 6, -20, 7, 6);
-        ctx.strokeRect(rp.facing * 6, -20, 7, 6);
+        drawPixelCharacter(ctx, {
+          skinColor: rp.skinColor,
+          facing: rp.facing,
+          scale: 1.125,
+        });
 
         drawHeadAndTool(rp.wearables, rp.facing, 0);
         ctx.restore();
 
-        drawPlayerTag(cur.x + s.w / 2, cur.y - 13, rp.username, '#a7f3d0');
+        drawPlayerTag(cur.x + s.w / 2, cur.y - 13, rp.username, '#a7f3d0', rp.clanTag);
 
         const rBubble = chatBubblesRef.current[rp.username.toLowerCase()];
         if (rBubble && Date.now() < rBubble.until) {
@@ -2059,49 +2139,36 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       const blinkHide = s.invulnTimer > 0 && Math.floor(nowPerf / 70) % 2 === 0;
       if (!blinkHide) {
         ctx.save();
-        const footX = s.px + s.w / 2;
-        const footY = s.py + s.h;
+        const footX = Math.round(s.px + s.w / 2);
+        const footY = Math.round(s.py + s.h);
         ctx.translate(footX, footY);
+        if (s.onGround) {
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.28)';
+          ctx.beginPath();
+          ctx.ellipse(0, 0, 13, 3.5, 0, 0, Math.PI * 2);
+          ctx.fill();
+        }
         ctx.scale(s.squashX, s.squashY);
 
         drawBackGear(p.wearables, s.facing);
 
-        // Legs
-        const stride = s.vx !== 0 && s.onGround ? Math.sin(s.walkPhase) * 4 : 0;
-        ctx.fillStyle = '#334155';
-        ctx.fillRect(-8 + stride, -9, 6, 9);
-        ctx.fillRect(2 - stride, -9, 6, 9);
+        const stride = s.vx !== 0 && s.onGround ? Math.sin(s.walkPhase) * 3.5 : 0;
+        const punchExtend = s.punchTimer > 0 ? s.facing * 8 : 0;
 
-        // Torso
-        ctx.fillStyle = '#2563eb';
-        ctx.fillRect(-9, -22, 18, 14);
-        ctx.strokeStyle = '#0f172a';
-        ctx.lineWidth = 1.5;
-        ctx.strokeRect(-9, -22, 18, 14);
-
-        // Head
-        ctx.fillStyle = '#fbd3b6';
-        ctx.fillRect(-9, -34, 18, 13);
-        ctx.strokeRect(-9, -34, 18, 13);
-
-        // Eyes
-        const eyeOffset = s.facing * 3;
-        ctx.fillStyle = '#0f172a';
-        ctx.fillRect(-3 + eyeOffset, -30, 3, 4);
-        ctx.fillRect(3 + eyeOffset, -30, 3, 4);
-
-        // Punching Arm
-        const punchExtend = s.punchTimer > 0 ? s.facing * 9 : 0;
-        ctx.fillStyle = '#fbd3b6';
-        ctx.fillRect(s.facing * 6 + punchExtend, -20, 7, 6);
-        ctx.strokeRect(s.facing * 6 + punchExtend, -20, 7, 6);
+        drawPixelCharacter(ctx, {
+          skinColor: p.skinColor,
+          facing: s.facing,
+          scale: 1.125,
+          walkStride: stride,
+          punchExtend,
+        });
 
         drawHeadAndTool(p.wearables, s.facing, punchExtend);
 
         ctx.restore();
 
         // Player Name Tag
-        drawPlayerTag(s.px + s.w / 2, s.py - 13, p.username, '#ffffff');
+        drawPlayerTag(s.px + s.w / 2, s.py - 13, p.username, '#ffffff', p.clanTag);
 
         const myBubble = chatBubblesRef.current[p.username.toLowerCase()];
         if (myBubble && Date.now() < myBubble.until) {

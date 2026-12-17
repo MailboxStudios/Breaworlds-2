@@ -190,6 +190,11 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
     setGeneratedToken(null);
   };
 
+  useEffect(() => {
+    setSoundEnabled(gameAudio.isEnabled());
+    return gameAudio.subscribe(setSoundEnabled);
+  }, []);
+
   const handleToggleSound = async () => {
     const res = await gameAudio.toggleSound();
     setSoundEnabled(res.enabled);
@@ -700,7 +705,7 @@ export const TitlePortal: React.FC<TitlePortalProps> = ({
 
           {/* Right Column: Info & World Entry Panel */}
           <aside className="game-panel p-5 sm:p-6 min-h-[268px] flex flex-col justify-between gap-4">
-            <div key={activeTab} className="tab-animate space-y-2.5">
+            <div key={activeTab} className="tab-animate space-y-2.5 min-w-0">
               <h1 className="text-3xl sm:text-[38px] font-bold tracking-tight leading-tight text-balance">
                 {TAB_COPY[activeTab].title}
               </h1>

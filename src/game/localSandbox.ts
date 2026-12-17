@@ -304,6 +304,7 @@ function makeRandomToken(): string {
 export function registerLocalAccount(
   rawUsername: string,
   rawEmail: string,
+  skinColor?: string,
 ):
   | { ok: true; username: string; generatedPassword: string; accessToken: string; player: PlayerProfile; message: string }
   | { ok: false; error: string } {
@@ -328,6 +329,9 @@ export function registerLocalAccount(
   }
   const password = makeRandomToken();
   const profile = createLocalStarterProfile(username, email);
+  if (skinColor && /^#[0-9a-f]{6}$/i.test(skinColor.trim())) {
+    profile.skinColor = skinColor.trim().toLowerCase();
+  }
   accounts[key] = { username, email, password, profile };
   writeLocalAccounts(accounts);
   return {

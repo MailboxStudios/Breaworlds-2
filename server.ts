@@ -21,6 +21,10 @@ export interface PlayerProfile {
   username: string;
   email: string;
   gems: number;
+  skinColor?: string;
+  clanId?: string | null;
+  clanTag?: string | null;
+  clanName?: string | null;
   inventory: Record<string, number>;
   wearables: {
     hat: string | null;
@@ -29,6 +33,31 @@ export interface PlayerProfile {
   };
   discoveredSplices: string[];
   createdAt: string;
+}
+
+function sanitizeSkinColor(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.trim().toLowerCase();
+  return /^#[0-9a-f]{6}$/.test(cleaned) ? cleaned : undefined;
+}
+
+type ClanRole = 'leader' | 'officer' | 'member';
+
+interface ClanMember {
+  username: string;
+  role: ClanRole;
+  joinedAt: string;
+}
+
+interface StoredClan {
+  id: string;
+  tag: string;
+  name: string;
+  leader: string;
+  description: string;
+  members: ClanMember[];
+  createdAt: string;
+  updatedAt: string;
 }
 
 interface StoredAccount {
@@ -107,11 +136,13 @@ interface StoredWorld {
   worldLockId?: string | null;
   invisibleLock?: boolean;
   worldAccess?: string[];
+  worldClanAccess?: string[];
   smallLocks: Array<{
     x: number;
     y: number;
     owner: string;
     access?: string[];
+    clanAccess?: string[];
     lockId?: string;
     radius?: number;
   }>;
@@ -141,6 +172,7 @@ interface StoreData {
   accounts: Record<string, StoredAccount>;
   sessions: Record<string, string>;
   worlds: Record<string, StoredWorld>;
+  clans?: Record<string, StoredClan>;
   bannedUsers?: Record<string, BannedUserRecord>;
   mutedUsers?: Record<string, MutedUserRecord>;
 }
@@ -354,6 +386,7 @@ let store: StoreData = {
   accounts: {},
   sessions: {},
   worlds: {},
+  clans: {},
   bannedUsers: {},
   mutedUsers: {},
 };
@@ -367,6 +400,7 @@ async function loadStore(): Promise<void> {
       accounts: parsed.accounts || {},
       sessions: parsed.sessions || {},
       worlds: parsed.worlds || {},
+      clans: parsed.clans || {},
       bannedUsers: parsed.bannedUsers || {},
       mutedUsers: parsed.mutedUsers || {},
     };
@@ -375,6 +409,7 @@ async function loadStore(): Promise<void> {
       accounts: {},
       sessions: {},
       worlds: {},
+      clans: {},
       bannedUsers: {},
       mutedUsers: {},
     };
@@ -480,6 +515,36 @@ function isModAccount(account: StoredAccount | null): boolean {
   return STUDIO_GEM_BONUS_ACCOUNTS.has(account.username.toLowerCase());
 }
 
+function getPlayerClan(username?: string | null): StoredClan | null {
+  if (!username || !store.clans) return null;
+  const low = username.toLowerCase();
+  for (const clan of Object.values(store.clans)) {
+    if (clan.members.some((m) => m.username.toLowerCase() === low)) {
+      return clan;
+    }
+  }
+  return null;
+}
+
+function withClanFields(profile: PlayerProfile): PlayerProfile {
+  const clan = getPlayerClan(profile.username);
+  return {
+    ...profile,
+    clanId: clan ? clan.id : null,
+    clanTag: clan ? clan.tag : null,
+    clanName: clan ? clan.name : null,
+  };
+}
+
+function hasWorldClanAccess(world: StoredWorld | undefined | null, username?: string | null): boolean {
+  if (!world || !username || !Array.isArray(world.worldClanAccess) || world.worldClanAccess.length === 0) {
+    return false;
+  }
+  const clan = getPlayerClan(username);
+  if (!clan) return false;
+  return world.worldClanAccess.some((cid) => cid.toLowerCase() === clan.id.toLowerCase());
+}
+
 async function startServer() {
   await loadStore();
 
@@ -543,10 +608,12 @@ async function startServer() {
     const salt = crypto.randomBytes(16).toString('hex');
     const passwordHash = hashPassword(effectivePassword, salt);
 
+    const regSkinColor = sanitizeSkinColor(req.body?.skinColor);
     const profile: PlayerProfile = {
       username: usernameRaw,
       email: emailRaw,
       gems: STARTER_GEMS,
+      ...(regSkinColor ? { skinColor: regSkinColor } : {}),
       inventory: defaultStarterInventory(),
       wearables: { hat: null, wings: null, tool: null },
       discoveredSplices: [],
@@ -640,7 +707,7 @@ async function startServer() {
     res.json({
       accessToken,
       username: account.username,
-      player: account.profile,
+      player: withClanFields(account.profile),
     });
   });
 
@@ -667,7 +734,7 @@ async function startServer() {
       res.status(401).json({ error: 'Not authenticated' });
       return;
     }
-    res.json({ player: account.profile });
+    res.json({ player: withClanFields(account.profile) });
   });
 
   app.post('/api/player/sync', async (req, res) => {
@@ -689,13 +756,19 @@ async function startServer() {
     if (Array.isArray(body?.discoveredSplices)) {
       account.profile.discoveredSplices = body.discoveredSplices;
     }
+    const nextSkin = sanitizeSkinColor(body?.skinColor);
+    if (nextSkin) {
+      account.profile.skinColor = nextSkin;
+    }
     await saveStore();
-    res.json({ player: account.profile });
+    res.json({ player: withClanFields(account.profile) });
   });
 
   interface LivePlayer {
     id: string;
     username: string;
+    clanTag?: string | null;
+    skinColor?: string;
     x: number;
     y: number;
     facing: 1 | -1;
@@ -711,9 +784,10 @@ async function startServer() {
     id: string;
     sender: string;
     text: string;
-    kind: 'chat' | 'system' | 'whisper' | 'emote' | 'sb';
+    kind: 'chat' | 'system' | 'whisper' | 'emote' | 'sb' | 'clan';
     world?: string;
     target?: string;
+    clanTag?: string;
     timestamp: number;
   }
 
@@ -727,6 +801,7 @@ async function startServer() {
   const worldSubscribers = new Map<string, Set<StreamSubscriber>>();
   const worldPlayers = new Map<string, Map<string, LivePlayer>>();
   const worldChats = new Map<string, ChatEntry[]>();
+  const clanChats = new Map<string, ChatEntry[]>();
 
   const pruneAndGetPlayers = (worldName: string): LivePlayer[] => {
     const map = worldPlayers.get(worldName);
@@ -779,6 +854,392 @@ async function startServer() {
     if (list.length > 40) list.splice(0, list.length - 40);
     broadcastWorldEvent(worldName, 'chat', { message: entry });
   };
+
+  const broadcastClanEvent = (clanId: string, eventName: string, payload: unknown) => {
+    const clan = store.clans?.[clanId];
+    if (!clan) return;
+    const memberSet = new Set(clan.members.map((m) => m.username.toLowerCase()));
+    const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const subs of worldSubscribers.values()) {
+      for (const sub of subs) {
+        if (!memberSet.has(sub.username.toLowerCase())) continue;
+        try {
+          sub.res.write(frame);
+        } catch {
+          subs.delete(sub);
+        }
+      }
+    }
+  };
+
+  const pushClanChat = (clanId: string, entry: ChatEntry) => {
+    if (!clanChats.has(clanId)) {
+      clanChats.set(clanId, []);
+    }
+    const list = clanChats.get(clanId)!;
+    list.push(entry);
+    if (list.length > 50) list.splice(0, list.length - 50);
+    broadcastClanEvent(clanId, 'clan_chat', { message: entry });
+  };
+
+  // ================= CLAN / GUILD ROUTES =================
+  app.get('/api/clans', (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const clansMap = store.clans || {};
+    const list = Object.values(clansMap)
+      .filter((c) => {
+        if (!q) return true;
+        return (
+          c.name.toLowerCase().includes(q) ||
+          c.tag.toLowerCase().includes(q) ||
+          c.leader.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => b.members.length - a.members.length || a.name.localeCompare(b.name))
+      .map((c) => ({
+        id: c.id,
+        tag: c.tag,
+        name: c.name,
+        leader: c.leader,
+        memberCount: c.members.length,
+        description: c.description,
+      }));
+    res.json({ clans: list });
+  });
+
+  app.get('/api/clans/me', (req, res) => {
+    const account = getAuthAccount(req);
+    if (!account) {
+      res.status(401).json({ error: 'Log in with an account to join or create a clan.' });
+      return;
+    }
+    const clan = getPlayerClan(account.username);
+    res.json({
+      clan,
+      chatHistory: clan ? (clanChats.get(clan.id) || []).slice(-30) : [],
+      player: withClanFields(account.profile),
+    });
+  });
+
+  app.post('/api/clans/create', async (req, res) => {
+    const account = getAuthAccount(req);
+    if (!account) {
+      res.status(401).json({ error: 'Log in with an online account to create a clan.' });
+      return;
+    }
+    if (getPlayerClan(account.username)) {
+      res.status(400).json({ error: 'You are already in a clan. Leave your current clan first.' });
+      return;
+    }
+    const rawName = typeof req.body?.name === 'string' ? req.body.name.trim().replace(/\s+/g, ' ') : '';
+    const rawTag = typeof req.body?.tag === 'string' ? req.body.tag.trim().toUpperCase().replace(/[^A-Z0-9]/g, '') : '';
+    const description =
+      typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 120) : '';
+
+    if (!/^[A-Za-z0-9 _-]{3,24}$/.test(rawName)) {
+      res.status(400).json({ error: 'Clan name must be 3-24 characters (letters, numbers, spaces, - or _).' });
+      return;
+    }
+    if (!/^[A-Z0-9]{2,5}$/.test(rawTag)) {
+      res.status(400).json({ error: 'Clan tag must be 2-5 letters or numbers (e.g. FROST).' });
+      return;
+    }
+
+    if (!store.clans) store.clans = {};
+    const nameLow = rawName.toLowerCase();
+    const clash = Object.values(store.clans).find(
+      (c) => c.name.toLowerCase() === nameLow || c.tag.toLowerCase() === rawTag.toLowerCase(),
+    );
+    if (clash) {
+      res.status(409).json({
+        error:
+          clash.tag.toLowerCase() === rawTag.toLowerCase()
+            ? `Clan tag [${rawTag}] is already taken.`
+            : `Clan name "${rawName}" already exists.`,
+      });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const id = `clan_${rawTag.toLowerCase()}_${crypto.randomBytes(3).toString('hex')}`;
+    const clan: StoredClan = {
+      id,
+      tag: rawTag,
+      name: rawName,
+      leader: account.username,
+      description: description || `${rawName} guild in Breaworlds 2.`,
+      members: [
+        {
+          username: account.username,
+          role: 'leader',
+          joinedAt: nowIso,
+        },
+      ],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    store.clans[id] = clan;
+    await saveStore();
+
+    pushClanChat(id, {
+      id: `clansys_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      sender: 'Clan',
+      clanTag: clan.tag,
+      text: `${account.username} founded [${clan.tag}] ${clan.name}!`,
+      kind: 'clan',
+      timestamp: Date.now(),
+    });
+
+    res.status(201).json({
+      clan,
+      chatHistory: (clanChats.get(id) || []).slice(-30),
+      player: withClanFields(account.profile),
+    });
+  });
+
+  app.post('/api/clans/:id/join', async (req, res) => {
+    const account = getAuthAccount(req);
+    if (!account) {
+      res.status(401).json({ error: 'Log in with an online account to join a clan.' });
+      return;
+    }
+    if (getPlayerClan(account.username)) {
+      res.status(400).json({ error: 'You are already in a clan. Leave your current clan first.' });
+      return;
+    }
+    const clan = store.clans?.[req.params.id];
+    if (!clan) {
+      res.status(404).json({ error: 'Clan not found.' });
+      return;
+    }
+    if (clan.members.length >= 60) {
+      res.status(400).json({ error: 'This clan has reached its 60 member cap.' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    clan.members.push({
+      username: account.username,
+      role: 'member',
+      joinedAt: nowIso,
+    });
+    clan.updatedAt = nowIso;
+    await saveStore();
+
+    broadcastClanEvent(clan.id, 'clan_update', { clan });
+    pushClanChat(clan.id, {
+      id: `clansys_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      sender: 'Clan',
+      clanTag: clan.tag,
+      text: `${account.username} joined [${clan.tag}] ${clan.name}!`,
+      kind: 'clan',
+      timestamp: Date.now(),
+    });
+
+    res.json({
+      clan,
+      chatHistory: (clanChats.get(clan.id) || []).slice(-30),
+      player: withClanFields(account.profile),
+    });
+  });
+
+  app.post('/api/clans/leave', async (req, res) => {
+    const account = getAuthAccount(req);
+    if (!account) {
+      res.status(401).json({ error: 'Not authenticated' });
+      return;
+    }
+    const clan = getPlayerClan(account.username);
+    if (!clan) {
+      res.status(404).json({ error: 'You are not in a clan.' });
+      return;
+    }
+    const lower = account.username.toLowerCase();
+    clan.members = clan.members.filter((m) => m.username.toLowerCase() !== lower);
+    if (clan.members.length === 0) {
+      delete store.clans![clan.id];
+      clanChats.delete(clan.id);
+      for (const w of Object.values(store.worlds)) {
+        if (Array.isArray(w.worldClanAccess)) {
+          w.worldClanAccess = w.worldClanAccess.filter((cid) => cid !== clan.id);
+        }
+        for (const sl of w.smallLocks) {
+          if (Array.isArray(sl.clanAccess)) {
+            sl.clanAccess = sl.clanAccess.filter((cid) => cid !== clan.id);
+          }
+        }
+      }
+      await saveStore();
+      res.json({ clan: null, disbanded: true, player: withClanFields(account.profile) });
+      return;
+    }
+
+    if (clan.leader.toLowerCase() === lower) {
+      const nextLeader =
+        clan.members.find((m) => m.role === 'officer') || clan.members[0];
+      nextLeader.role = 'leader';
+      clan.leader = nextLeader.username;
+    }
+    clan.updatedAt = new Date().toISOString();
+    await saveStore();
+
+    broadcastClanEvent(clan.id, 'clan_update', { clan });
+    pushClanChat(clan.id, {
+      id: `clansys_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      sender: 'Clan',
+      clanTag: clan.tag,
+      text: `${account.username} left the clan.`,
+      kind: 'clan',
+      timestamp: Date.now(),
+    });
+
+    res.json({ clan: null, player: withClanFields(account.profile) });
+  });
+
+  app.post('/api/clans/manage', async (req, res) => {
+    const account = getAuthAccount(req);
+    if (!account) {
+      res.status(401).json({ error: 'Not authenticated' });
+      return;
+    }
+    const clan = getPlayerClan(account.username);
+    if (!clan) {
+      res.status(404).json({ error: 'You are not in a clan.' });
+      return;
+    }
+    const actor = clan.members.find((m) => m.username.toLowerCase() === account.username.toLowerCase());
+    if (!actor || (actor.role !== 'leader' && actor.role !== 'officer')) {
+      res.status(403).json({ error: 'Only the Clan Leader or Officers can manage the clan.' });
+      return;
+    }
+
+    const action = typeof req.body?.action === 'string' ? req.body.action : '';
+    const targetName = typeof req.body?.target === 'string' ? req.body.target.trim() : '';
+
+    if (action === 'update_desc') {
+      const desc = typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 120) : '';
+      clan.description = desc || `${clan.name} guild in Breaworlds 2.`;
+      clan.updatedAt = new Date().toISOString();
+      await saveStore();
+      broadcastClanEvent(clan.id, 'clan_update', { clan });
+      res.json({ clan });
+      return;
+    }
+
+    const targetMember = clan.members.find((m) => m.username.toLowerCase() === targetName.toLowerCase());
+    if (!targetMember) {
+      res.status(404).json({ error: 'Member not found in your clan.' });
+      return;
+    }
+    if (targetMember.username.toLowerCase() === account.username.toLowerCase()) {
+      res.status(400).json({ error: 'Use Leave Clan instead.' });
+      return;
+    }
+
+    if (action === 'promote' || action === 'demote') {
+      if (actor.role !== 'leader') {
+        res.status(403).json({ error: 'Only the Clan Leader can promote or demote members.' });
+        return;
+      }
+      targetMember.role = action === 'promote' ? 'officer' : 'member';
+      clan.updatedAt = new Date().toISOString();
+      await saveStore();
+      broadcastClanEvent(clan.id, 'clan_update', { clan });
+      pushClanChat(clan.id, {
+        id: `clansys_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        sender: 'Clan',
+        clanTag: clan.tag,
+        text: `${account.username} ${action === 'promote' ? 'promoted' : 'demoted'} ${targetMember.username} to ${targetMember.role}.`,
+        kind: 'clan',
+        timestamp: Date.now(),
+      });
+      res.json({ clan });
+      return;
+    }
+
+    if (action === 'kick') {
+      if (targetMember.role === 'leader' || (actor.role === 'officer' && targetMember.role === 'officer')) {
+        res.status(403).json({ error: 'You cannot remove a member of equal or higher rank.' });
+        return;
+      }
+      clan.members = clan.members.filter((m) => m.username.toLowerCase() !== targetMember.username.toLowerCase());
+      clan.updatedAt = new Date().toISOString();
+      await saveStore();
+
+      // Notify kicked member directly if online
+      for (const subs of worldSubscribers.values()) {
+        for (const sub of subs) {
+          if (sub.username.toLowerCase() === targetMember.username.toLowerCase()) {
+            try {
+              sub.res.write(
+                `event: clan_update\ndata: ${JSON.stringify({ clan: null, kickedBy: account.username })}\n\n`,
+              );
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+      broadcastClanEvent(clan.id, 'clan_update', { clan });
+      pushClanChat(clan.id, {
+        id: `clansys_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        sender: 'Clan',
+        clanTag: clan.tag,
+        text: `${account.username} removed ${targetMember.username} from the clan.`,
+        kind: 'clan',
+        timestamp: Date.now(),
+      });
+      res.json({ clan });
+      return;
+    }
+
+    res.status(400).json({ error: 'Unknown clan management action.' });
+  });
+
+  app.post('/api/clans/chat', (req, res) => {
+    const account = getAuthAccount(req);
+    if (!account) {
+      res.status(401).json({ error: 'Log in with an online account to use clan chat.' });
+      return;
+    }
+    const clan = getPlayerClan(account.username);
+    if (!clan) {
+      res.status(404).json({ error: 'Join or create a clan first to use clan chat.' });
+      return;
+    }
+    const userKey = account.username.toLowerCase();
+    if (store.bannedUsers?.[userKey]) {
+      res.status(403).json({ error: 'You are banned from Breaworlds 2.' });
+      return;
+    }
+    const mute = store.mutedUsers?.[userKey];
+    if (mute && mute.until > Date.now() && !STUDIO_GEM_BONUS_ACCOUNTS.has(userKey)) {
+      const minsLeft = Math.max(1, Math.ceil((mute.until - Date.now()) / 60000));
+      res.status(403).json({ error: `You are muted by ${mute.mutedBy} (${minsLeft}m left).` });
+      return;
+    }
+
+    const text = typeof req.body?.text === 'string' ? req.body.text.trim().slice(0, 220) : '';
+    const worldName =
+      typeof req.body?.world === 'string'
+        ? req.body.world.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18)
+        : undefined;
+    if (!text) {
+      res.status(400).json({ error: 'Empty clan message.' });
+      return;
+    }
+    const entry: ChatEntry = {
+      id: `clanmsg_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+      sender: account.username,
+      text,
+      kind: 'clan',
+      world: worldName,
+      clanTag: clan.tag,
+      timestamp: Date.now(),
+    };
+    pushClanChat(clan.id, entry);
+    res.json({ ok: true, message: entry });
+  });
 
   app.get('/api/worlds', (_req, res) => {
     const list = Object.values(store.worlds).map((w) => ({
@@ -863,6 +1324,13 @@ async function startServer() {
     if (history.length > 0) {
       res.write(`event: chat_history\ndata: ${JSON.stringify({ messages: history.slice(-20) })}\n\n`);
     }
+    const subClan = getPlayerClan(username);
+    if (subClan) {
+      const clanHistory = clanChats.get(subClan.id) || [];
+      if (clanHistory.length > 0) {
+        res.write(`event: clan_chat_history\ndata: ${JSON.stringify({ messages: clanHistory.slice(-25) })}\n\n`);
+      }
+    }
 
     const keepAlive = setInterval(() => {
       try {
@@ -910,9 +1378,14 @@ async function startServer() {
     if (!worldPlayers.has(clean)) {
       worldPlayers.set(clean, new Map());
     }
+    const liveClan = getPlayerClan(username);
+    const presenceSkin =
+      sanitizeSkinColor(req.body?.skinColor) || store.accounts[username.toLowerCase()]?.profile?.skinColor;
     worldPlayers.get(clean)!.set(clientId, {
       id: clientId,
       username,
+      clanTag: liveClan ? liveClan.tag : null,
+      ...(presenceSkin ? { skinColor: presenceSkin } : {}),
       x,
       y,
       facing,
@@ -1301,7 +1774,8 @@ async function startServer() {
       isModAccount(authAcc) ||
       (Boolean(w?.owner) &&
         (w!.owner!.toLowerCase() === lowerKicker ||
-          (w!.worldAccess || []).some((u) => u.toLowerCase() === lowerKicker)));
+          (w!.worldAccess || []).some((u) => u.toLowerCase() === lowerKicker) ||
+          hasWorldClanAccess(w, kicker)));
     if (!isWorldManager) {
       res.status(403).json({
         error: w?.owner
@@ -1614,7 +2088,8 @@ async function startServer() {
       !existing.owner ||
       isModAccount(authAcc) ||
       existing.owner.toLowerCase() === lowerUser ||
-      (existing.worldAccess || []).some((u) => u.toLowerCase() === lowerUser);
+      (existing.worldAccess || []).some((u) => u.toLowerCase() === lowerUser) ||
+      hasWorldClanAccess(existing, username);
     if (!hasAccess) {
       res.status(403).json({ error: `Only ${existing.owner} or trusted builders can edit signs here.` });
       return;
@@ -1649,7 +2124,8 @@ async function startServer() {
       (authAcc &&
         ((existing.owner && existing.owner.toLowerCase() === authLower) ||
           isModAccount(authAcc) ||
-          (existing.worldAccess || []).some((u) => u.toLowerCase() === authLower)));
+          (existing.worldAccess || []).some((u) => u.toLowerCase() === authLower) ||
+          hasWorldClanAccess(existing, authAcc.username)));
 
     if (!canModifyInvisibleWorld) {
       res.status(403).json({ error: 'Protected by an Invisible Lock!' });
@@ -1729,6 +2205,11 @@ async function startServer() {
     }
     if (Array.isArray(body?.worldAccess)) {
       existing.worldAccess = body.worldAccess.filter((n: unknown) => typeof n === 'string').slice(0, 24);
+    }
+    if (Array.isArray(body?.worldClanAccess)) {
+      existing.worldClanAccess = body.worldClanAccess
+        .filter((cid: unknown): cid is string => typeof cid === 'string' && Boolean(store.clans?.[cid]))
+        .slice(0, 16);
     }
     if (Array.isArray(body?.smallLocks)) {
       existing.smallLocks = body.smallLocks;
@@ -1812,7 +2293,7 @@ async function startServer() {
     const exePath = await ensureWindowsExe();
     if (!exePath) {
       res.status(503).json({
-        error: 'Windows .exe builder is currently unavailable on this host. Use install-and-play.bat from the repo.',
+        error: 'Windows .exe builder is currently unavailable on this host.',
       });
       return;
     }
@@ -1885,8 +2366,7 @@ async function startServer() {
     }
     res.status(404).json({
       available: false,
-      error:
-        'Signed Breaworlds 2.apk is not attached yet. Please install from the browser menu or build via GitHub Actions.',
+      error: 'Signed Breaworlds 2.apk is not attached yet. Please install from the browser menu.',
     });
   });
 

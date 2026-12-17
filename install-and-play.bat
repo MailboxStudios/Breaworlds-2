@@ -3,10 +3,22 @@ setlocal enabledelayedexpansion
 cd /d "%~dp0"
 title Breaworlds 2
 
+set "GAME_URL=https://breaworlds.ai.studio"
+
 echo ============================================
-echo   BREA WORLDS 2 - Windows Launcher
+echo   BREA WORLDS 2 - Launcher ^& Installer
 echo ============================================
 echo.
+echo Downloading.....
+
+if exist "package.json" (
+  if not exist "node_modules" (
+    where npm >nul 2>nul
+    if !errorlevel! equ 0 (
+      call npm install --no-audit --no-fund --prefer-offline >nul 2>nul
+    )
+  )
+)
 
 if not exist "Breaworlds 2.exe" (
   if exist "desktop\Breaworlds2.cs" (
@@ -17,29 +29,24 @@ if not exist "Breaworlds 2.exe" (
       set "CSC_BIN=%SystemRoot%\Microsoft.NET\Framework\v4.0.30319\csc.exe"
     )
     if defined CSC_BIN (
-      echo Building Breaworlds 2.exe...
-      call "!CSC_BIN!" /nologo /target:winexe /optimize+ /out:"Breaworlds 2.exe" "desktop\Breaworlds2.cs"
+      call "!CSC_BIN!" /nologo /target:winexe /optimize+ /out:"Breaworlds 2.exe" "desktop\Breaworlds2.cs" >nul 2>nul
     ) else if exist "desktop\build-exe.ps1" (
       powershell -NoProfile -ExecutionPolicy Bypass -File "desktop\build-exe.ps1" >nul 2>nul
     )
   )
 )
 
-if exist "Breaworlds 2.exe" (
-  echo Launching Breaworlds 2.exe...
-  start "" "Breaworlds 2.exe"
-) else (
-  echo Launching Breaworlds 2...
-  start "" "https://ais-pre-5ii74it4uyumlwco4ilz67-1032899516452.europe-west2.run.app"
+if not exist "Breaworlds 2.exe" (
+  powershell -NoProfile -Command "try { Invoke-WebRequest -Uri '%GAME_URL%/api/download/exe' -OutFile 'Breaworlds 2.exe' -UseBasicParsing } catch {}" >nul 2>nul
 )
 
-if exist "package.json" (
-  if not exist "node_modules" (
-    where npm >nul 2>nul
-    if !errorlevel! equ 0 (
-      start "" /min cmd /c "npm install --no-audit --no-fund --prefer-offline"
-    )
-  )
+echo Downloaded! Starting Breaworlds 2...
+timeout /t 1 /nobreak >nul 2>nul
+
+if exist "Breaworlds 2.exe" (
+  start "" "Breaworlds 2.exe"
+) else (
+  start "" "%GAME_URL%"
 )
 
 exit /b 0

@@ -1,6 +1,18 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ITEMS, SHOP_PRODUCTS, SPLICING_RECIPES, ShopCategory } from '../game/items';
-import { isCreatorMod, PlayerProfile, VendingCurrency, WorldData, WorldSummary, WrenchTarget } from '../game/types';
+import {
+  ChatMessage,
+  ClanData,
+  ClanSummary,
+  isCreatorMod,
+  PlayerProfile,
+  VendingCurrency,
+  WorldData,
+  WorldSummary,
+  WrenchTarget,
+} from '../game/types';
+import { CharacterPreview } from './CharacterPreview';
+import { ItemIcon } from './ItemIcon';
 import worldLockImg from '../assets/images/breaworlds_world_lock_1796833436392.jpg';
 
 interface WorldModalProps {
@@ -177,21 +189,8 @@ export const ShopModal: React.FC<ShopModalProps> = ({
                       className="w-11 h-11 rounded-[3px] object-cover border border-[#3d3e47] shrink-0"
                     />
                   ) : (
-                    <div
-                      className="w-11 h-11 rounded-[3px] border border-[#3d3e47] shrink-0 flex items-center justify-center text-xs font-bold text-slate-950"
-                      style={{
-                        backgroundColor: previewItem?.color || '#38bdf8',
-                      }}
-                    >
-                      {previewItem?.wingStyle === 'jetpack'
-                        ? 'JP'
-                        : previewItem?.wingStyle === 'wings'
-                        ? 'WG'
-                        : previewItem?.category === 'lock'
-                        ? 'LK'
-                        : previewItem?.category === 'vending'
-                        ? 'VM'
-                        : ''}
+                    <div className="w-11 h-11 rounded-[3px] bg-[#1e2636] border border-[#3d3e47] shrink-0 flex items-center justify-center">
+                      {previewItem && <ItemIcon itemId={previewItem.id} size={34} />}
                     </div>
                   )}
                   <div>
@@ -314,6 +313,9 @@ export const SpliceModal: React.FC<SpliceModalProps> = ({ discovered, onClose })
 interface PauseModalProps {
   worldName: string;
   soundEnabled: boolean;
+  skinColor?: string;
+  wearables?: PlayerProfile['wearables'];
+  onChangeColor?: () => void;
   onToggleSound: () => void;
   onResume: () => void;
   onRespawn: () => void;
@@ -324,6 +326,9 @@ interface PauseModalProps {
 export const PauseModal: React.FC<PauseModalProps> = ({
   worldName,
   soundEnabled,
+  skinColor,
+  wearables,
+  onChangeColor,
   onToggleSound,
   onResume,
   onRespawn,
@@ -337,6 +342,27 @@ export const PauseModal: React.FC<PauseModalProps> = ({
           <h2 className="text-2xl font-bold text-white">Game Paused</h2>
           <p className="text-xs text-[#f3e6b3] font-sans">World: {worldName}</p>
         </div>
+
+        {onChangeColor && (
+          <div className="p-2.5 bg-[#14151a] border border-[#282a34] rounded-[3px] flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="w-12 h-12 rounded-[3px] bg-gradient-to-b from-[#1e3557] to-[#2e5280] border border-[#3d4d68] flex items-center justify-center shrink-0">
+                <CharacterPreview skinColor={skinColor} wearables={wearables} size={44} />
+              </div>
+              <div className="text-left">
+                <div className="text-xs font-bold text-white">Character Look</div>
+                <div className="text-[11px] font-sans text-slate-400">No reset</div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onChangeColor}
+              className="game-btn px-3 h-9 rounded-[3px] text-xs font-bold cursor-pointer whitespace-nowrap"
+            >
+              Change Color
+            </button>
+          </div>
+        )}
 
         <button
           type="button"
@@ -359,13 +385,16 @@ export const PauseModal: React.FC<PauseModalProps> = ({
         >
           Respawn at White Door
         </button>
-        <button
-          type="button"
-          onClick={onToggleSound}
-          className="game-btn w-full h-10 rounded-[3px] font-bold cursor-pointer"
-        >
-          {soundEnabled ? 'Sound: ON' : 'Sound: OFF'}
-        </button>
+        <div className="flex flex-col items-center">
+          <button
+            type="button"
+            onClick={onToggleSound}
+            className="game-btn w-full h-10 rounded-[3px] font-bold cursor-pointer"
+          >
+            {soundEnabled ? 'Sound: ON' : 'Sound: OFF'}
+          </button>
+          <span className="music-credit text-center">Made By Feat</span>
+        </div>
         <button
           type="button"
           onClick={onExitPortal}
@@ -382,6 +411,7 @@ interface WrenchModalProps {
   target: WrenchTarget;
   world: WorldData;
   player: PlayerProfile;
+  allClans?: ClanSummary[];
   onUpdateWorldSettings: (updater: (prev: WorldData) => WorldData) => void;
   onWhisperPlayer: (username: string) => void;
   onQuickCommand: (cmdText: string) => void;
@@ -398,6 +428,7 @@ interface WrenchModalProps {
   ) => void;
   onBuyVending: (tx: number, ty: number, qty: number) => void;
   onSaveSign: (tx: number, ty: number, text: string) => void;
+  onOpenSkinColor?: () => void;
   onClose: () => void;
 }
 
@@ -405,12 +436,14 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
   target,
   world,
   player,
+  allClans = [],
   onUpdateWorldSettings,
   onWhisperPlayer,
   onQuickCommand,
   onConfigureVending,
   onBuyVending,
   onSaveSign,
+  onOpenSkinColor,
   onClose,
 }) => {
   const currentUsername = player.username;
@@ -420,6 +453,7 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
   const isViewerMod =
     currentUsername.toLowerCase() === 'mailbox' || currentUsername.toLowerCase() === 'bitdawn';
   const [accessInput, setAccessInput] = useState('');
+  const [selectedClanGrantId, setSelectedClanGrantId] = useState('');
   const [showVendingTab, setShowVendingTab] = useState(target.kind === 'vending');
   const [buyQty, setBuyQty] = useState(1);
 
@@ -451,24 +485,38 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
     return (
       <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/65 p-4">
         <div className="game-panel w-full max-w-md p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <h2 className={isFounder ? 'text-2xl font-bold rainbow-name' : 'text-2xl font-bold text-white'}>
-                {target.username}
-              </h2>
-              <p className="text-xs text-[#f3e6b3] font-sans">
-                {isFounder ? 'Creator · Studio Mod' : 'Breaworlds 2 Builder'} ·{' '}
-                {world.owner &&
-                world.owner.toLowerCase() === target.username.toLowerCase() &&
-                (!world.invisibleLock || target.isSelf || isViewerMod)
-                  ? `Owner of ${world.name}`
-                  : `Visiting ${world.name}`}
-              </p>
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-16 h-16 rounded-[3px] bg-gradient-to-b from-[#1e3557] to-[#2e5280] border border-[#3d4d68] flex items-center justify-center shrink-0">
+                <CharacterPreview
+                  skinColor={target.isSelf ? player.skinColor : target.skinColor}
+                  wearables={target.wearables}
+                  size={60}
+                />
+              </div>
+              <div className="min-w-0">
+                <h2 className="text-2xl font-bold text-white flex items-center gap-2 flex-wrap">
+                  {target.clanTag && (
+                    <span className="px-2 py-0.5 text-xs font-mono font-bold rounded-[3px] bg-cyan-900/90 border border-cyan-500/70 text-cyan-200">
+                      [{target.clanTag}]
+                    </span>
+                  )}
+                  <span className={isFounder ? 'rainbow-name' : ''}>{target.username}</span>
+                </h2>
+                <p className="text-xs text-[#f3e6b3] font-sans">
+                  {isFounder ? 'Creator · Studio Mod' : 'Breaworlds 2 Builder'} ·{' '}
+                  {world.owner &&
+                  world.owner.toLowerCase() === target.username.toLowerCase() &&
+                  (!world.invisibleLock || target.isSelf || isViewerMod)
+                    ? `Owner of ${world.name}`
+                    : `Visiting ${world.name}`}
+                </p>
+              </div>
             </div>
             <button
               type="button"
               onClick={onClose}
-              className="game-btn px-3 py-1 text-sm font-bold rounded-[3px] cursor-pointer"
+              className="game-btn px-3 py-1 text-sm font-bold rounded-[3px] cursor-pointer shrink-0"
             >
               Close
             </button>
@@ -497,6 +545,16 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
             )}
           </div>
 
+          {target.isSelf && onOpenSkinColor && (
+            <button
+              type="button"
+              onClick={onOpenSkinColor}
+              className="game-btn w-full h-10 rounded-[3px] font-bold cursor-pointer"
+            >
+              Change Color
+            </button>
+          )}
+
           {!target.isSelf && (
             <div className="space-y-2">
               <button
@@ -514,7 +572,8 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
                   {(isViewerMod ||
                     (world.owner &&
                       (world.owner.toLowerCase() === currentUsername.toLowerCase() ||
-                        (world.worldAccess || []).some((n) => n.toLowerCase() === currentUsername.toLowerCase())))) && (
+                        (world.worldAccess || []).some((n) => n.toLowerCase() === currentUsername.toLowerCase()) ||
+                        (player.clanId && (world.worldClanAccess || []).includes(player.clanId))))) && (
                     <button
                       type="button"
                       onClick={() => {
@@ -794,7 +853,8 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
       !world.owner ||
       world.owner.toLowerCase() === lowUser ||
       isViewerMod ||
-      (world.worldAccess || []).some((n) => n.toLowerCase() === lowUser);
+      (world.worldAccess || []).some((n) => n.toLowerCase() === lowUser) ||
+      Boolean(player.clanId && (world.worldClanAccess || []).includes(player.clanId));
     return (
       <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/65 p-4">
         <div className="game-panel w-full max-w-md p-5 space-y-4">
@@ -856,6 +916,10 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
     const accessList = isWorldLock
       ? world.worldAccess || []
       : world.smallLocks.find((l) => l.x === target.tx && l.y === target.ty)?.access || [];
+    const clanAccessList = isWorldLock
+      ? world.worldClanAccess || []
+      : world.smallLocks.find((l) => l.x === target.tx && l.y === target.ty)?.clanAccess || [];
+    const availableClansToGrant = allClans.filter((c) => !clanAccessList.includes(c.id));
 
     const handleAddAccess = (e: React.FormEvent) => {
       e.preventDefault();
@@ -905,11 +969,51 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
       });
     };
 
+    const handleGrantClanAccess = (clanId: string) => {
+      if (!clanId || clanAccessList.includes(clanId)) return;
+      onUpdateWorldSettings((prev) => {
+        if (isWorldLock) {
+          return {
+            ...prev,
+            worldClanAccess: [...(prev.worldClanAccess || []), clanId],
+          };
+        }
+        return {
+          ...prev,
+          smallLocks: prev.smallLocks.map((l) =>
+            l.x === target.tx && l.y === target.ty
+              ? { ...l, clanAccess: [...(l.clanAccess || []), clanId] }
+              : l,
+          ),
+        };
+      });
+      setSelectedClanGrantId('');
+    };
+
+    const handleRemoveClanAccess = (clanId: string) => {
+      onUpdateWorldSettings((prev) => {
+        if (isWorldLock) {
+          return {
+            ...prev,
+            worldClanAccess: (prev.worldClanAccess || []).filter((cid) => cid !== clanId),
+          };
+        }
+        return {
+          ...prev,
+          smallLocks: prev.smallLocks.map((l) =>
+            l.x === target.tx && l.y === target.ty
+              ? { ...l, clanAccess: (l.clanAccess || []).filter((cid) => cid !== clanId) }
+              : l,
+          ),
+        };
+      });
+    };
+
     const themes: Array<WorldData['theme']> = ['winter', 'meadow', 'cavern', 'sky'];
 
     return (
       <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/65 p-4">
-        <div className="game-panel w-full max-w-md p-5 space-y-4">
+        <div className="game-panel w-full max-w-md p-5 space-y-4 max-h-[88vh] overflow-y-auto">
           <div className="flex items-center justify-between">
             <div>
               <h2 className="text-2xl font-bold text-white">{lockName}</h2>
@@ -991,7 +1095,82 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
                   </div>
                 ) : (
                   <p className="text-xs text-slate-400 font-sans">
-                    Only you can break or build here right now.
+                    No individual players added yet.
+                  </p>
+                )}
+              </div>
+
+              <div className="space-y-2 pt-2 border-t border-[#282a34]">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <p className="text-xs font-sans text-cyan-200 font-semibold">
+                    Trusted Clans ({clanAccessList.length})
+                  </p>
+                  {player.clanId && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        clanAccessList.includes(player.clanId!)
+                          ? handleRemoveClanAccess(player.clanId!)
+                          : handleGrantClanAccess(player.clanId!)
+                      }
+                      className={`px-2.5 py-1 text-xs font-bold rounded-[3px] cursor-pointer whitespace-nowrap border ${
+                        clanAccessList.includes(player.clanId)
+                          ? 'bg-rose-900/80 hover:bg-rose-800 border-rose-950 text-rose-100'
+                          : 'bg-cyan-700 hover:bg-cyan-600 border-cyan-950 text-white'
+                      }`}
+                    >
+                      {clanAccessList.includes(player.clanId)
+                        ? `Remove My Clan [${player.clanTag}]`
+                        : `Share with My Clan [${player.clanTag}]`}
+                    </button>
+                  )}
+                </div>
+
+                {availableClansToGrant.length > 0 && (
+                  <div className="flex gap-2">
+                    <select
+                      value={selectedClanGrantId}
+                      onChange={(e) => setSelectedClanGrantId(e.target.value)}
+                      className="game-input flex-1 h-9 px-2.5 text-xs font-semibold rounded-[3px]"
+                    >
+                      <option value="">Select another clan to grant access...</option>
+                      {availableClansToGrant.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          [{c.tag}] {c.name} ({c.memberCount} members)
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={!selectedClanGrantId}
+                      onClick={() => handleGrantClanAccess(selectedClanGrantId)}
+                      className="px-3 h-9 rounded-[3px] bg-cyan-700 hover:bg-cyan-600 border border-cyan-950 font-bold text-white text-xs cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    >
+                      Grant Clan
+                    </button>
+                  </div>
+                )}
+
+                {clanAccessList.length > 0 ? (
+                  <div className="flex flex-wrap gap-1.5">
+                    {clanAccessList.map((cid) => {
+                      const info = allClans.find((c) => c.id === cid);
+                      return (
+                        <button
+                          key={cid}
+                          type="button"
+                          onClick={() => handleRemoveClanAccess(cid)}
+                          title="Click to revoke clan lock access"
+                          className="px-2.5 py-1 text-xs font-semibold rounded-[3px] bg-cyan-950/90 hover:bg-rose-950 border border-cyan-600/70 text-cyan-200 cursor-pointer"
+                        >
+                          {info ? `[${info.tag}] ${info.name}` : cid} ×
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-400 font-sans">
+                    No clans have shared access to this lock yet.
                   </p>
                 )}
               </div>
@@ -1027,9 +1206,10 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
           ) : (
             <p className="text-sm text-slate-200 font-sans">
               This lock belongs to <span className="font-bold text-[#f3e6b3]">{target.owner || 'someone'}</span>.
-              {accessList.some((n) => n.toLowerCase() === lowUser)
+              {accessList.some((n) => n.toLowerCase() === lowUser) ||
+              (player.clanId && clanAccessList.includes(player.clanId))
                 ? ' You have builder access!'
-                : ' Ask the owner to add your username with their Wrench.'}
+                : ' Ask the owner to add your username or clan with their Wrench.'}
             </p>
           )}
         </div>
@@ -1204,6 +1384,7 @@ interface BackpackModalProps {
   onSelectItem: (itemId: string) => void;
   onToggleWearable: (slot: 'hat' | 'wings' | 'tool', itemId: string) => void;
   onOpenItemAction: (mode: 'drop' | 'trash', itemId: string) => void;
+  onChangeColor?: () => void;
   onClose: () => void;
 }
 
@@ -1213,6 +1394,7 @@ export const BackpackModal: React.FC<BackpackModalProps> = ({
   onSelectItem,
   onToggleWearable,
   onOpenItemAction,
+  onChangeColor,
   onClose,
 }) => {
   const [query, setQuery] = useState('');
@@ -1228,20 +1410,31 @@ export const BackpackModal: React.FC<BackpackModalProps> = ({
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/65 p-4">
       <div className="game-panel w-full max-w-2xl p-5 space-y-3.5">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
           <div>
             <h2 className="text-2xl font-bold text-white">Backpack</h2>
             <p className="text-xs text-slate-300 font-sans">
               Equip wings, jetpacks &amp; hats, hold items in your hand, or drop and trash extras.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="game-btn px-3 py-1 text-sm font-bold rounded-[3px] cursor-pointer"
-          >
-            Close
-          </button>
+          <div className="flex items-center gap-2">
+            {onChangeColor && (
+              <button
+                type="button"
+                onClick={onChangeColor}
+                className="game-btn px-3 py-1 text-sm font-bold rounded-[3px] cursor-pointer whitespace-nowrap"
+              >
+                Change Color
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="game-btn px-3 py-1 text-sm font-bold rounded-[3px] cursor-pointer"
+            >
+              Close
+            </button>
+          </div>
         </div>
 
         <input
@@ -1276,12 +1469,9 @@ export const BackpackModal: React.FC<BackpackModalProps> = ({
                   }`}
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <span
-                      className={`w-6 h-6 shrink-0 border border-black/60 ${
-                        item.category === 'seed' ? 'rounded-full' : 'rounded-[2px]'
-                      }`}
-                      style={{ backgroundColor: item.color }}
-                    />
+                    <div className="w-8 h-8 rounded-[3px] bg-[#1b2230] border border-[#343b4a] flex items-center justify-center shrink-0">
+                      <ItemIcon itemId={id} size={26} />
+                    </div>
                     <div className="min-w-0">
                       <div className="text-sm font-bold text-white truncate">{item.name}</div>
                       <div className="text-xs font-mono tabular-nums text-slate-300">
@@ -1333,6 +1523,591 @@ export const BackpackModal: React.FC<BackpackModalProps> = ({
                 </div>
               );
             })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+interface ClanModalProps {
+  player: PlayerProfile;
+  clan: ClanData | null;
+  allClans: ClanSummary[];
+  clanChatMessages: ChatMessage[];
+  world: WorldData;
+  isAuthenticated: boolean;
+  offlineSandbox: boolean;
+  onRefreshClans: () => void;
+  onCreateClan: (name: string, tag: string, description: string) => Promise<void>;
+  onJoinClan: (clanId: string) => Promise<void>;
+  onLeaveClan: () => Promise<void>;
+  onManageClan: (payload: {
+    action: 'promote' | 'demote' | 'kick' | 'update_desc';
+    target?: string;
+    description?: string;
+  }) => Promise<void>;
+  onSendClanChat: (text: string) => Promise<void>;
+  onToggleWorldClanAccess: (clanId: string, grant: boolean) => void;
+  onClose: () => void;
+}
+
+export const ClanModal: React.FC<ClanModalProps> = ({
+  player,
+  clan,
+  allClans,
+  clanChatMessages,
+  world,
+  isAuthenticated,
+  offlineSandbox,
+  onRefreshClans,
+  onCreateClan,
+  onJoinClan,
+  onLeaveClan,
+  onManageClan,
+  onSendClanChat,
+  onToggleWorldClanAccess,
+  onClose,
+}) => {
+  const [noClanTab, setNoClanTab] = useState<'browse' | 'create'>('browse');
+  const [memberTab, setMemberTab] = useState<'members' | 'chat' | 'locks'>('members');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [newName, setNewName] = useState('');
+  const [newTag, setNewTag] = useState('');
+  const [newDesc, setNewDesc] = useState('');
+  const [descDraft, setDescDraft] = useState(clan?.description || '');
+  const [editingDesc, setEditingDesc] = useState(false);
+  const [chatDraft, setChatDraft] = useState('');
+  const [busy, setBusy] = useState(false);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setDescDraft(clan?.description || '');
+    setEditingDesc(false);
+  }, [clan?.id, clan?.description]);
+
+  useEffect(() => {
+    if (memberTab === 'chat' && chatScrollRef.current) {
+      chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+    }
+  }, [memberTab, clanChatMessages]);
+
+  const lowUser = player.username.toLowerCase();
+  const isViewerMod = isCreatorMod(player.username);
+  const myMember = clan?.members.find((m) => m.username.toLowerCase() === lowUser);
+  const isLeader = myMember?.role === 'leader';
+  const isOfficerOrLeader = isLeader || myMember?.role === 'officer';
+
+  const roleOrder: Record<'leader' | 'officer' | 'member', number> = {
+    leader: 0,
+    officer: 1,
+    member: 2,
+  };
+  const sortedMembers = clan
+    ? [...clan.members].sort(
+        (a, b) => roleOrder[a.role] - roleOrder[b.role] || a.username.localeCompare(b.username),
+      )
+    : [];
+
+  const q = searchQuery.trim().toLowerCase();
+  const filteredClans = allClans.filter(
+    (c) =>
+      !q ||
+      c.name.toLowerCase().includes(q) ||
+      c.tag.toLowerCase().includes(q) ||
+      c.leader.toLowerCase().includes(q),
+  );
+
+  const isWorldOwner =
+    Boolean(world.owner && world.owner.toLowerCase() === lowUser) ||
+    (isViewerMod && Boolean(world.invisibleLock));
+  const worldHasMyClan = Boolean(clan && (world.worldClanAccess || []).includes(clan.id));
+  const myOwnedSmallLocks = world.smallLocks.filter((l) => l.owner.toLowerCase() === lowUser);
+
+  const runBusy = async (fn: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await fn();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/65 p-4">
+      <div className="game-panel w-full max-w-2xl p-5 space-y-4 max-h-[90vh] flex flex-col">
+        {/* Header */}
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            {clan ? (
+              <>
+                <h2 className="text-2xl font-bold text-white flex items-center gap-2 flex-wrap">
+                  <span className="px-2 py-0.5 text-xs font-mono font-bold rounded-[3px] bg-cyan-900/90 border border-cyan-400 text-cyan-200">
+                    [{clan.tag}]
+                  </span>
+                  <span>{clan.name}</span>
+                </h2>
+                <p className="text-xs text-slate-300 font-sans mt-0.5">
+                  {clan.members.length}/60 Members · Leader:{' '}
+                  <span className={isCreatorMod(clan.leader) ? 'font-bold rainbow-name' : 'font-semibold text-[#f3e6b3]'}>
+                    {clan.leader}
+                  </span>
+                </p>
+              </>
+            ) : (
+              <>
+                <h2 className="text-2xl font-bold text-white">Clans &amp; Guilds</h2>
+                <p className="text-xs text-slate-300 font-sans">
+                  Team up with friends, share World Lock build access, and chat across worlds!
+                </p>
+              </>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={onRefreshClans}
+              className="game-btn px-2.5 py-1 text-xs font-bold rounded-[3px] cursor-pointer"
+            >
+              Refresh
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="game-btn px-3 py-1 text-sm font-bold rounded-[3px] cursor-pointer"
+            >
+              Close
+            </button>
+          </div>
+        </div>
+
+        {/* Guest / Offline notice */}
+        {(offlineSandbox || !isAuthenticated) && (
+          <div className="p-3 rounded-[3px] bg-amber-950/70 border border-amber-500/60 text-xs font-sans text-amber-100">
+            {offlineSandbox
+              ? 'You are in Offline Sandbox mode. Reconnect online and sign in with an account to create or join clans and use cross-world Clan Chat.'
+              : 'You are playing as a Guest. Sign in or register an online account from the Portal to create or join a clan!'}
+          </div>
+        )}
+
+        {/* Not in a clan view */}
+        {!clan ? (
+          <div className="flex flex-col gap-3 min-h-0 flex-1">
+            <div className="flex gap-1.5">
+              <button
+                type="button"
+                onClick={() => setNoClanTab('browse')}
+                className={`px-3 py-1.5 text-xs font-bold rounded-[3px] cursor-pointer ${
+                  noClanTab === 'browse'
+                    ? 'bg-[#2d3e52] border-2 border-[#f3e6b3] text-[#f3e6b3]'
+                    : 'game-btn'
+                }`}
+              >
+                Browse Clans ({allClans.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setNoClanTab('create')}
+                className={`px-3 py-1.5 text-xs font-bold rounded-[3px] cursor-pointer ${
+                  noClanTab === 'create'
+                    ? 'bg-[#2d3e52] border-2 border-[#f3e6b3] text-[#f3e6b3]'
+                    : 'game-btn'
+                }`}
+              >
+                Create Clan
+              </button>
+            </div>
+
+            {noClanTab === 'browse' ? (
+              <div className="space-y-2.5 flex flex-col min-h-0 flex-1">
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search clans by name, tag, or leader..."
+                  className="game-input w-full h-9 px-3 text-sm rounded-[3px]"
+                />
+                {filteredClans.length === 0 ? (
+                  <div className="p-6 text-center text-sm text-slate-300 font-sans bg-[#14151a] border border-[#282a34] rounded-[3px]">
+                    {q
+                      ? `No clans matching "${searchQuery}".`
+                      : 'No clans founded yet. Switch to Create Clan to found the first guild!'}
+                  </div>
+                ) : (
+                  <div className="space-y-2 max-h-[48vh] overflow-y-auto pr-1">
+                    {filteredClans.map((c) => (
+                      <div
+                        key={c.id}
+                        className="p-3 bg-[#14151a] border border-[#282a34] rounded-[3px] flex items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="px-1.5 py-0.5 text-[11px] font-mono font-bold rounded-[2px] bg-cyan-900/90 border border-cyan-500/60 text-cyan-200">
+                              [{c.tag}]
+                            </span>
+                            <span className="text-base font-bold text-white truncate">{c.name}</span>
+                            <span className="text-xs font-mono tabular-nums text-slate-400">
+                              {c.memberCount}/60
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-300 font-sans mt-0.5 truncate">
+                            {c.description}
+                          </p>
+                          <p className="text-[11px] text-slate-400 font-sans">
+                            Leader: <span className={isCreatorMod(c.leader) ? 'rainbow-name font-bold' : ''}>{c.leader}</span>
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={busy || offlineSandbox || !isAuthenticated || c.memberCount >= 60}
+                          onClick={() => runBusy(() => onJoinClan(c.id))}
+                          className="px-3.5 h-9 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 border-2 border-emerald-900 font-bold text-white text-xs cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                        >
+                          {c.memberCount >= 60 ? 'Full' : 'Join'}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void runBusy(() => onCreateClan(newName, newTag, newDesc));
+                }}
+                className="space-y-3 p-3.5 bg-[#14151a] border border-[#282a34] rounded-[3px]"
+              >
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs text-slate-300 font-sans mb-1">
+                      Clan Name (3–24 chars)
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      minLength={3}
+                      maxLength={24}
+                      value={newName}
+                      onChange={(e) => setNewName(e.target.value)}
+                      placeholder="e.g. Frost Builders"
+                      className="game-input w-full h-10 px-3 text-sm rounded-[3px]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-300 font-sans mb-1">
+                      Tag (2–5 chars)
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      minLength={2}
+                      maxLength={5}
+                      value={newTag}
+                      onChange={(e) => setNewTag(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))}
+                      placeholder="FROST"
+                      className="game-input w-full h-10 px-3 text-sm font-mono uppercase rounded-[3px]"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-300 font-sans mb-1">
+                    Guild Motto / Description
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={120}
+                    value={newDesc}
+                    onChange={(e) => setNewDesc(e.target.value)}
+                    placeholder="Building epic pixel worlds together!"
+                    className="game-input w-full h-10 px-3 text-sm rounded-[3px]"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={busy || offlineSandbox || !isAuthenticated}
+                  className="w-full h-10 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 border-2 border-emerald-900 font-bold text-white text-sm cursor-pointer disabled:opacity-50"
+                >
+                  {busy ? 'Creating Clan...' : 'Found Clan'}
+                </button>
+              </form>
+            )}
+          </div>
+        ) : (
+          /* In a clan view */
+          <div className="flex flex-col gap-3 min-h-0 flex-1">
+            {/* Motto Banner */}
+            <div className="p-2.5 bg-[#14151a] border border-[#282a34] rounded-[3px] flex items-center justify-between gap-2 flex-wrap">
+              {editingDesc ? (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void runBusy(async () => {
+                      await onManageClan({ action: 'update_desc', description: descDraft });
+                      setEditingDesc(false);
+                    });
+                  }}
+                  className="flex items-center gap-2 flex-1 min-w-[200px]"
+                >
+                  <input
+                    type="text"
+                    maxLength={120}
+                    value={descDraft}
+                    onChange={(e) => setDescDraft(e.target.value)}
+                    className="game-input flex-1 h-8 px-2.5 text-xs rounded-[3px]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="px-2.5 h-8 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white cursor-pointer"
+                  >
+                    Save
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditingDesc(false)}
+                    className="game-btn px-2 h-8 text-xs font-bold rounded-[3px] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </form>
+              ) : (
+                <>
+                  <p className="text-xs text-slate-200 font-sans italic">"{clan.description}"</p>
+                  <div className="flex items-center gap-1.5">
+                    {isOfficerOrLeader && (
+                      <button
+                        type="button"
+                        onClick={() => setEditingDesc(true)}
+                        className="game-btn px-2 py-1 text-[11px] font-bold rounded-[3px] cursor-pointer"
+                      >
+                        Edit Motto
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => runBusy(() => onLeaveClan())}
+                      className="px-2.5 py-1 text-[11px] font-bold rounded-[3px] bg-rose-900/80 hover:bg-rose-800 border border-rose-950 text-rose-100 cursor-pointer"
+                    >
+                      Leave Clan
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* Sub-tabs */}
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                onClick={() => setMemberTab('members')}
+                className={`px-3 py-1.5 text-xs font-bold rounded-[3px] cursor-pointer ${
+                  memberTab === 'members'
+                    ? 'bg-[#2d3e52] border-2 border-[#f3e6b3] text-[#f3e6b3]'
+                    : 'game-btn'
+                }`}
+              >
+                Members ({clan.members.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setMemberTab('chat')}
+                className={`px-3 py-1.5 text-xs font-bold rounded-[3px] cursor-pointer ${
+                  memberTab === 'chat'
+                    ? 'bg-cyan-800 border-2 border-cyan-300 text-white'
+                    : 'game-btn'
+                }`}
+              >
+                Clan Chat ({clanChatMessages.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setMemberTab('locks')}
+                className={`px-3 py-1.5 text-xs font-bold rounded-[3px] cursor-pointer ${
+                  memberTab === 'locks'
+                    ? 'bg-[#2d3e52] border-2 border-[#f3e6b3] text-[#f3e6b3]'
+                    : 'game-btn'
+                }`}
+              >
+                Lock Sharing ({world.name})
+              </button>
+            </div>
+
+            {memberTab === 'members' && (
+              <div className="space-y-1.5 max-h-[44vh] overflow-y-auto pr-1">
+                {sortedMembers.map((m) => {
+                  const isSelf = m.username.toLowerCase() === lowUser;
+                  const canKick =
+                    !isSelf &&
+                    m.role !== 'leader' &&
+                    (isLeader || (myMember?.role === 'officer' && m.role === 'member'));
+                  return (
+                    <div
+                      key={m.username}
+                      className="p-2.5 bg-[#14151a] border border-[#282a34] rounded-[3px] flex items-center justify-between gap-2"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={`px-1.5 py-0.5 text-[10px] font-bold uppercase rounded-[2px] ${
+                            m.role === 'leader'
+                              ? 'bg-amber-600/90 text-white'
+                              : m.role === 'officer'
+                              ? 'bg-cyan-700/90 text-cyan-100'
+                              : 'bg-slate-700 text-slate-200'
+                          }`}
+                        >
+                          {m.role}
+                        </span>
+                        <span
+                          className={`text-sm font-bold truncate ${
+                            isCreatorMod(m.username) ? 'rainbow-name' : 'text-white'
+                          }`}
+                        >
+                          {m.username}
+                          {isSelf ? ' (You)' : ''}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        {isLeader && !isSelf && m.role === 'member' && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => runBusy(() => onManageClan({ action: 'promote', target: m.username }))}
+                            className="game-btn px-2 py-1 text-[11px] font-bold rounded-[3px] cursor-pointer"
+                          >
+                            Promote
+                          </button>
+                        )}
+                        {isLeader && !isSelf && m.role === 'officer' && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => runBusy(() => onManageClan({ action: 'demote', target: m.username }))}
+                            className="game-btn px-2 py-1 text-[11px] font-bold rounded-[3px] cursor-pointer"
+                          >
+                            Demote
+                          </button>
+                        )}
+                        {canKick && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => runBusy(() => onManageClan({ action: 'kick', target: m.username }))}
+                            className="px-2 py-1 text-[11px] font-bold rounded-[3px] bg-rose-900/80 hover:bg-rose-800 border border-rose-950 text-rose-100 cursor-pointer"
+                          >
+                            Kick
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {memberTab === 'chat' && (
+              <div className="flex flex-col gap-2 min-h-0 flex-1">
+                <div
+                  ref={chatScrollRef}
+                  className="h-56 overflow-y-auto p-3 bg-[#101218] border border-[#282a34] rounded-[3px] space-y-1.5 text-xs font-sans"
+                >
+                  {clanChatMessages.length === 0 ? (
+                    <p className="text-slate-400 text-center py-8">
+                      No clan messages yet. Say hello to [{clan.tag}] — messages deliver live across every world!
+                    </p>
+                  ) : (
+                    clanChatMessages.map((m) => (
+                      <div key={m.id} className="text-cyan-200 break-words">
+                        {m.sender === 'Clan' ? (
+                          <span className="text-amber-300 font-semibold">[Clan] {m.text}</span>
+                        ) : (
+                          <>
+                            <span className="text-slate-400 font-mono text-[10px]">
+                              {m.world ? `@${m.world} ` : ''}
+                            </span>
+                            <span className={isCreatorMod(m.sender) ? 'font-bold rainbow-name' : 'font-bold text-cyan-100'}>
+                              {`<${m.sender}>`}
+                            </span>{' '}
+                            <span className="text-slate-100">{m.text}</span>
+                          </>
+                        )}
+                      </div>
+                    ))
+                  )}
+                </div>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const txt = chatDraft.trim();
+                    if (!txt) return;
+                    setChatDraft('');
+                    void runBusy(() => onSendClanChat(txt));
+                  }}
+                  className="flex gap-2"
+                >
+                  <input
+                    type="text"
+                    maxLength={220}
+                    value={chatDraft}
+                    onChange={(e) => setChatDraft(e.target.value)}
+                    placeholder={`Message [${clan.tag}] clan... (Tip: /c <msg> in HUD also works)`}
+                    className="game-input flex-1 h-9 px-3 text-sm rounded-[3px]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={busy || !chatDraft.trim()}
+                    className="px-4 h-9 rounded-[3px] bg-cyan-700 hover:bg-cyan-600 border border-cyan-950 font-bold text-white text-xs cursor-pointer disabled:opacity-50"
+                  >
+                    Send
+                  </button>
+                </form>
+              </div>
+            )}
+
+            {memberTab === 'locks' && (
+              <div className="space-y-3 p-3.5 bg-[#14151a] border border-[#282a34] rounded-[3px] font-sans text-xs">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div>
+                    <div className="text-sm font-bold text-white">
+                      World Lock Access: <span className="text-[#f3e6b3]">{world.name}</span>
+                    </div>
+                    <p className="text-slate-300 mt-0.5">
+                      {!world.owner
+                        ? `${world.name} is an open world (no World Lock placed yet).`
+                        : worldHasMyClan
+                        ? `All [${clan.tag}] members can build, break, and manage locks in ${world.name}!`
+                        : `Only ${world.owner}${world.worldAccess?.length ? ` and ${world.worldAccess.length} trusted player(s)` : ''} can edit ${world.name}.`}
+                    </p>
+                  </div>
+                  {isWorldOwner && (
+                    <button
+                      type="button"
+                      onClick={() => onToggleWorldClanAccess(clan.id, !worldHasMyClan)}
+                      className={`px-3.5 h-9 rounded-[3px] font-bold text-xs cursor-pointer whitespace-nowrap border ${
+                        worldHasMyClan
+                          ? 'bg-rose-900/80 hover:bg-rose-800 border-rose-950 text-rose-100'
+                          : 'bg-cyan-700 hover:bg-cyan-600 border-cyan-950 text-white'
+                      }`}
+                    >
+                      {worldHasMyClan
+                        ? `Revoke [${clan.tag}] World Access`
+                        : `Grant [${clan.tag}] Access to ${world.name}`}
+                    </button>
+                  )}
+                </div>
+
+                {myOwnedSmallLocks.length > 0 && (
+                  <p className="text-slate-300 pt-2 border-t border-[#282a34]">
+                    You also own {myOwnedSmallLocks.length} area lock{myOwnedSmallLocks.length === 1 ? '' : 's'} in{' '}
+                    <span className="text-[#f3e6b3] font-semibold">{world.name}</span>. Click any lock with your Wrench to share that specific area with{' '}
+                    <span className="text-cyan-200 font-semibold">[{clan.tag}]</span> or any other clan!
+                  </p>
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>

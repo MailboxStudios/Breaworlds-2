@@ -1,16 +1,46 @@
-const FEAT_MUSIC_URL =
-  'https://imagetourl.im/api/storage/file?key=anon%2F-%2F8203599995986-42412a86-56a6-430c-a4a7-f8425a0c8d4d-Breaworlds_Mini_Game_Theme.mp3';
+const BASE_URL = (import.meta.env?.BASE_URL || './').replace(/\/?$/, '/');
+const FEAT_MUSIC_URL = `${BASE_URL}assets/aistudio/Breaworlds_Mini_Game_Theme_364215a9.mp3`;
+
+type SoundListener = (enabled: boolean) => void;
 
 class BreaworldsAudio {
   private ctx: AudioContext | null = null;
   private musicEl: HTMLAudioElement | null = null;
   private soundEnabled = false;
   private musicPlaying = false;
+  private listeners = new Set<SoundListener>();
+
+  public isEnabled(): boolean {
+    return this.soundEnabled;
+  }
+
+  public isMusicStreaming(): boolean {
+    return this.musicPlaying;
+  }
+
+  public subscribe(listener: SoundListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private notify(): void {
+    for (const fn of this.listeners) {
+      try {
+        fn(this.soundEnabled);
+      } catch {
+        // ignore subscriber errors
+      }
+    }
+  }
 
   private ensureCtx(): AudioContext | null {
     if (!this.soundEnabled) return null;
     if (!this.ctx && typeof window !== 'undefined') {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (AudioCtx) {
         this.ctx = new AudioCtx();
       }
@@ -21,40 +51,79 @@ class BreaworldsAudio {
     return this.ctx;
   }
 
-  public isEnabled(): boolean {
-    return this.soundEnabled;
+  private ensureMusicEl(): HTMLAudioElement | null {
+    if (typeof window === 'undefined') return null;
+    if (!this.musicEl) {
+      const audio = new Audio(FEAT_MUSIC_URL);
+      audio.loop = true;
+      audio.preload = 'auto';
+      audio.volume = 0.38;
+      audio.addEventListener('playing', () => {
+        this.musicPlaying = true;
+      });
+      audio.addEventListener('pause', () => {
+        this.musicPlaying = false;
+      });
+      audio.addEventListener('ended', () => {
+        if (this.soundEnabled && this.musicEl) {
+          this.musicEl.currentTime = 0;
+          this.musicEl.play().catch(() => {});
+        }
+      });
+      this.musicEl = audio;
+    }
+    return this.musicEl;
+  }
+
+  public async setEnabled(enabled: boolean): Promise<{ enabled: boolean; statusText: string }> {
+    if (enabled) {
+      this.soundEnabled = true;
+      this.ensureCtx();
+      const audio = this.ensureMusicEl();
+      this.notify();
+
+      if (audio) {
+        try {
+          if (audio.paused) {
+            await audio.play();
+          }
+          this.musicPlaying = true;
+          return {
+            enabled: true,
+            statusText: 'Now playing: Breaworlds Mini Game Theme — By Feat',
+          };
+        } catch {
+          this.musicPlaying = false;
+          return {
+            enabled: true,
+            statusText: 'Sound enabled! Click again if your browser paused audio.',
+          };
+        }
+      }
+      return { enabled: true, statusText: 'Game SFX enabled.' };
+    }
+
+    this.soundEnabled = false;
+    if (this.musicEl) {
+      this.musicEl.pause();
+      this.musicEl.currentTime = 0;
+    }
+    this.musicPlaying = false;
+    this.notify();
+    return { enabled: false, statusText: 'Sound disabled.' };
   }
 
   public async toggleSound(): Promise<{ enabled: boolean; statusText: string }> {
-    if (!this.soundEnabled) {
-      this.soundEnabled = true;
-      this.ensureCtx();
-      if (!this.musicEl) {
-        this.musicEl = new Audio(FEAT_MUSIC_URL);
-        this.musicEl.loop = true;
-        this.musicEl.volume = 0.35;
-      }
-      try {
-        await this.musicEl.play();
-        this.musicPlaying = true;
-        return { enabled: true, statusText: 'Breaworlds soundtrack — By Feat' };
-      } catch {
-        this.musicPlaying = false;
-        return { enabled: true, statusText: 'Game SFX enabled (soundtrack stream unavailable).' };
-      }
-    } else {
-      this.soundEnabled = false;
-      if (this.musicEl) {
-        this.musicEl.pause();
-        this.musicEl.currentTime = 0;
-      }
-      this.musicPlaying = false;
-      return { enabled: false, statusText: 'Sound disabled.' };
-    }
+    return this.setEnabled(!this.soundEnabled);
   }
 
-  public isMusicStreaming(): boolean {
-    return this.musicPlaying;
+  public ensureMusicPlayingIfEnabled(): void {
+    if (!this.soundEnabled) return;
+    this.ensureCtx();
+    const audio = this.ensureMusicEl();
+    if (audio && audio.paused) {
+      audio.play().catch(() => {});
+    }
   }
 
   private tone(

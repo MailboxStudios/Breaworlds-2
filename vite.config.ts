@@ -16,7 +16,12 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'assets/aistudio/unnamed_f44f6188.png'],
+        includeAssets: [
+          'favicon.ico',
+          'apple-touch-icon.png',
+          'assets/aistudio/unnamed_f44f6188.png',
+          'assets/aistudio/Breaworlds_Mini_Game_Theme_364215a9.mp3',
+        ],
         manifest: {
           id: manifestScope,
           name: 'Breaworlds 2',
