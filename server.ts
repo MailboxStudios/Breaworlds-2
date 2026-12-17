@@ -76,13 +76,16 @@ const STUDIO_GEM_BONUS_AMOUNT = 1000000;
 const STARTER_GEMS = 200;
 const INVISIBLE_OWNED_WORLDS: Record<string, 'Mailbox' | 'Bitdawn'> = {
   MAILBOX: 'Mailbox',
-  WINTER: 'Mailbox',
+  TEST: 'Mailbox',
   FARM: 'Mailbox',
+  WINTER: 'Mailbox',
   PARKOUR: 'Mailbox',
   BREAWORLDS: 'Bitdawn',
-  START: 'Bitdawn',
   TUTORIAL: 'Bitdawn',
   BITDAWN: 'Bitdawn',
+  START: 'Bitdawn',
+  TRADE: 'Bitdawn',
+  SANDBOX: 'Bitdawn',
 };
 
 function getStudioPasswordFromEnv(key: string): string | null {
@@ -421,6 +424,7 @@ async function loadStore(): Promise<void> {
     'START',
     'WINTER',
     'SANDBOX',
+    'TEST',
     'FARM',
     'TRADE',
     'PARKOUR',
@@ -3200,6 +3204,10 @@ async function startServer() {
   });
 
   const flushAndExit = () => {
+    if (!saveDebounceTimer) {
+      process.exit(0);
+      return;
+    }
     void saveStore().finally(() => process.exit(0));
   };
   process.once('SIGINT', flushAndExit);
