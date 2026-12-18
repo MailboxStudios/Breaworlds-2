@@ -6,8 +6,10 @@ import {
   ClanModal,
   ItemActionModal,
   PauseModal,
+  QuestsModal,
   ShopModal,
   SpliceModal,
+  TradeModal,
   WorldModal,
   WrenchModal,
 } from './components/GameModals';
@@ -19,6 +21,16 @@ import { ITEMS, SHOP_PRODUCTS, SPLICING_RECIPES } from './game/items';
 import { gameAudio } from './game/audio';
 import { apiUrl, probeServerHealth, wsUrl } from './game/api';
 import { DEFAULT_SKIN_COLOR, normalizeSkinColor } from './game/skinColors';
+import {
+  ALL_QUESTS_BONUS_REWARD,
+  DAILY_LOGIN_REWARDS,
+  generateDailyQuestsForDate,
+  getNextLoginDayNumber,
+  getUtcDateKey,
+  hasClaimableDailyRewards,
+  normalizePlayerDailyState,
+  QuestTaskKind,
+} from './game/quests';
 import {
   getOrCreateLocalWorld,
   listLocalWorlds,
@@ -34,6 +46,7 @@ import {
   OverheadBubble,
   PlayerProfile,
   RemotePlayerState,
+  TradeSessionState,
   VendingCurrency,
   WorldData,
   WorldDeltaPayload,
@@ -76,8 +89,20 @@ function createGuestProfile(): PlayerProfile {
 
 export default function App() {
   const [phase, setPhase] = useState<GamePhase>('TITLE_MENU');
-  const [activeModal, setActiveModal] = useState<'none' | 'worlds' | 'shop' | 'recipes' | 'bag' | 'clan' | 'skin'>('none');
+  const [activeModal, setActiveModal] = useState<
+    'none' | 'worlds' | 'shop' | 'recipes' | 'bag' | 'clan' | 'skin' | 'quests'
+  >('none');
   const [wrenchTarget, setWrenchTarget] = useState<WrenchTarget | null>(null);
+  const [activeTrade, setActiveTrade] = useState<TradeSessionState | null>(null);
+  const [incomingTradeInvite, setIncomingTradeInvite] = useState<{
+    tradeId: string;
+    from: string;
+    expiresAt: number;
+  } | null>(null);
+  const [incomingFriendInvite, setIncomingFriendInvite] = useState<{
+    from: string;
+    expiresAt: number;
+  } | null>(null);
   const [itemAction, setItemAction] = useState<{ mode: 'drop' | 'trash'; itemId: string } | null>(null);
   const [authToken, setAuthToken] = useState<string | null>(() => {
     try {
@@ -137,6 +162,9 @@ export default function App() {
   const [hp, setHp] = useState<number>(3);
   const [respawnCounter, setRespawnCounter] = useState<number>(0);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(gameAudio.isEnabled());
+  const [showRadar, setShowRadar] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true,
+  );
 
   useEffect(() => {
     setSoundEnabled(gameAudio.isEnabled());
@@ -163,12 +191,16 @@ export default function App() {
       : `bw_${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`,
   );
   const missedHeartbeatsRef = useRef<number>(0);
+  const lastNetworkOkAtRef = useRef<number>(Date.now());
   const sandboxUpgradeInFlightRef = useRef<boolean>(false);
   const toastTimerRef = useRef<number | null>(null);
   const worldSaveTimerRef = useRef<number | null>(null);
   const pendingWorldSaveRef = useRef<WorldData | null>(null);
   const profileSyncTimerRef = useRef<number | null>(null);
   const pendingProfileSyncRef = useRef<PlayerProfile | null>(null);
+  const questSyncTimerRef = useRef<number | null>(null);
+  const pendingQuestDeltasRef = useRef<Partial<Record<QuestTaskKind, number>>>({});
+  const pendingQuestWorldRef = useRef<string | null>(null);
 
   const showToast = useCallback((msg: string, tone: 'info' | 'warn' | 'good' = 'info') => {
     setToast({ msg, tone });
@@ -298,12 +330,19 @@ export default function App() {
       }
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         missedHeartbeatsRef.current = 0;
+        lastNetworkOkAtRef.current = Date.now();
+        setIsOnline(true);
+        return;
+      }
+      if (Date.now() - lastNetworkOkAtRef.current < 8000 && (typeof navigator === 'undefined' || navigator.onLine)) {
+        missedHeartbeatsRef.current = 0;
         setIsOnline(true);
         return;
       }
       const status = await probeServerHealth(2200);
       if (status === 'online') {
         missedHeartbeatsRef.current = 0;
+        lastNetworkOkAtRef.current = Date.now();
         setIsOnline(true);
       } else {
         missedHeartbeatsRef.current += 1;
@@ -411,7 +450,11 @@ export default function App() {
       return;
     }
     try {
-      const res = await fetch(apiUrl('/api/worlds'), { cache: 'no-store' });
+      const headers: Record<string, string> = {};
+      if (authToken && !authToken.startsWith('local_')) {
+        headers.Authorization = `Bearer ${authToken}`;
+      }
+      const res = await fetch(apiUrl('/api/worlds'), { cache: 'no-store', headers });
       if (!res.ok) throw new Error('Offline');
       const data = await res.json();
       if (Array.isArray(data.worlds)) {
@@ -423,7 +466,7 @@ export default function App() {
       setWorldList(listLocalWorlds());
       setIsOnline(false);
     }
-  }, [offlineSandbox]);
+  }, [authToken, offlineSandbox]);
 
   const loadClansData = useCallback(async () => {
     if (offlineSandbox || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
@@ -454,6 +497,7 @@ export default function App() {
               clanId: meData.player.clanId || null,
               clanTag: meData.player.clanTag || null,
               clanName: meData.player.clanName || null,
+              ...(meData.player.daily ? { daily: meData.player.daily } : {}),
             }));
           }
           if (!meData?.clan) {
@@ -474,72 +518,15 @@ export default function App() {
     void loadClansData();
   }, [loadClansData]);
 
-  const enterWorld = useCallback(
-    async (worldName: string, forceLocal = false) => {
-      await flushWorldSave();
-      const onlineCheck = typeof navigator === 'undefined' || navigator.onLine;
-      if (onlineCheck && !forceLocal) {
-        try {
-          const res = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(worldName)}`), {
-            cache: 'no-store',
-            headers: { Accept: 'application/json' },
-          });
-          const ct = (res.headers.get('content-type') || '').toLowerCase();
-          if (!res.ok || !ct.includes('application/json')) throw new Error('Could not load world');
-          const data = await res.json();
-          missedHeartbeatsRef.current = 0;
-          setIsOnline(true);
-          setOfflineSandbox(false);
-          setWorld(data.world);
-          setRemotePlayers(
-            Array.isArray(data.players)
-              ? data.players.filter((p: RemotePlayerState) => p.id !== clientIdRef.current)
-              : [],
-          );
-          setActiveModal('none');
-          setPhase('PLAYING');
-          gameAudio.playPortal();
-          showToast(`Entered world ${data.world.name}`, 'info');
-          loadWorldList();
-          void loadClansData();
-          return;
-        } catch {
-          // Fall through seamlessly into Offline Sandbox mode
-        }
-      }
-
-      const localWorld = getOrCreateLocalWorld(worldName);
-      setOfflineSandbox(true);
-      setRemotePlayers([]);
-      setWorld(localWorld);
-      setWorldList(listLocalWorlds());
-      setActiveModal('none');
-      setPhase('PLAYING');
-      gameAudio.playPortal();
-      showToast(`Entered ${localWorld.name} (Syncing Multiplayer...)`, 'info');
-    },
-    [flushWorldSave, loadClansData, loadWorldList, showToast],
-  );
-
-  const handleStartFromPortal = useCallback(
-    (authPlayer: PlayerProfile | null, token: string | null, startWorld = 'WINTER') => {
-      if (authPlayer && token) {
-        setPlayer(authPlayer);
-        setAuthToken(token);
-        try {
-          localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ token, player: authPlayer }));
-        } catch {
-          // ignore
-        }
-      }
-      setOfflineSandbox(false);
-      void enterWorld(startWorld, false);
-    },
-    [enterWorld],
-  );
-
   const handleUpdateProfile = useCallback(
     (updater: (prev: PlayerProfile) => PlayerProfile, skipServerSync = false) => {
+      if (skipServerSync) {
+        if (profileSyncTimerRef.current) {
+          window.clearTimeout(profileSyncTimerRef.current);
+          profileSyncTimerRef.current = null;
+        }
+        pendingProfileSyncRef.current = null;
+      }
       setPlayer((prev) => {
         const next = updater(prev);
         try {
@@ -583,6 +570,181 @@ export default function App() {
     [authToken, offlineSandbox],
   );
 
+  const flushQuestProgress = useCallback(async () => {
+    const deltas = pendingQuestDeltasRef.current;
+    const worldVisited = pendingQuestWorldRef.current;
+    pendingQuestDeltasRef.current = {};
+    pendingQuestWorldRef.current = null;
+    if (questSyncTimerRef.current) {
+      window.clearTimeout(questSyncTimerRef.current);
+      questSyncTimerRef.current = null;
+    }
+    const hasDeltas = Object.values(deltas).some((v) => typeof v === 'number' && v > 0);
+    if (!hasDeltas && !worldVisited) return;
+    if (!authToken || authToken.startsWith('local_') || offlineSandbox) return;
+    try {
+      const res = await fetch(apiUrl('/api/quests/progress'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ deltas, worldVisited }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.daily) {
+        handleUpdateProfile((prev) => ({ ...prev, daily: data.daily }), true);
+      }
+    } catch {
+      // keep local daily state smoothly
+    }
+  }, [authToken, handleUpdateProfile, offlineSandbox]);
+
+  const recordQuestEvent = useCallback(
+    (kind: QuestTaskKind, amount = 1, worldVisitedName?: string) => {
+      const inc = Math.max(0, Math.floor(amount));
+      if (inc <= 0 && !worldVisitedName) return;
+      const todayKey = getUtcDateKey();
+
+      handleUpdateProfile((prev) => {
+        const daily = normalizePlayerDailyState(prev.daily, todayKey);
+        if (inc > 0 && kind !== 'visit_worlds') {
+          daily.progress[kind] = Math.min(9999, (daily.progress[kind] || 0) + inc);
+        }
+        if (worldVisitedName) {
+          const cleanW = worldVisitedName.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18);
+          if (cleanW && !daily.visitedWorlds.includes(cleanW)) {
+            daily.visitedWorlds.push(cleanW);
+            daily.progress.visit_worlds = daily.visitedWorlds.length;
+          }
+        }
+        return { ...prev, daily };
+      }, true);
+
+      if (authToken && !authToken.startsWith('local_') && !offlineSandbox) {
+        if (inc > 0 && kind !== 'visit_worlds') {
+          pendingQuestDeltasRef.current[kind] = (pendingQuestDeltasRef.current[kind] || 0) + inc;
+        }
+        if (worldVisitedName) {
+          pendingQuestWorldRef.current = worldVisitedName;
+        }
+        if (questSyncTimerRef.current) window.clearTimeout(questSyncTimerRef.current);
+        questSyncTimerRef.current = window.setTimeout(() => {
+          void flushQuestProgress();
+        }, 420);
+      }
+    },
+    [authToken, flushQuestProgress, handleUpdateProfile, offlineSandbox],
+  );
+
+  const enterWorld = useCallback(
+    async (worldName: string, forceLocal = false) => {
+      await flushWorldSave();
+      const onlineCheck = typeof navigator === 'undefined' || navigator.onLine;
+      if (onlineCheck && !forceLocal) {
+        try {
+          const headers: Record<string, string> = { Accept: 'application/json' };
+          if (authToken && !authToken.startsWith('local_')) {
+            headers.Authorization = `Bearer ${authToken}`;
+          }
+          const res = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(worldName)}`), {
+            cache: 'no-store',
+            headers,
+          });
+          const ct = (res.headers.get('content-type') || '').toLowerCase();
+          if (!res.ok) {
+            if (ct.includes('application/json')) {
+              const errData = await res.json().catch(() => ({}));
+              const errMsg = errData?.error || `Cannot enter world ${worldName}.`;
+              showToast(errMsg, 'warn');
+              if (inWorldSessionRef.current) {
+                setChatMessages((prev) => [
+                  ...prev.slice(-60),
+                  {
+                    id: `sys_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                    sender: 'System',
+                    text: errMsg,
+                    kind: 'system',
+                    timestamp: Date.now(),
+                  },
+                ]);
+              }
+              return;
+            }
+            throw new Error('Could not load world');
+          }
+          if (!ct.includes('application/json')) throw new Error('Could not load world');
+          const data = await res.json();
+          missedHeartbeatsRef.current = 0;
+          setIsOnline(true);
+          setOfflineSandbox(false);
+          setWorld(data.world);
+          setRemotePlayers(
+            Array.isArray(data.players)
+              ? data.players.filter((p: RemotePlayerState) => p.id !== clientIdRef.current)
+              : [],
+          );
+          setActiveModal('none');
+          setPhase('PLAYING');
+          gameAudio.playPortal();
+          if (data.bannedWorld) {
+            showToast(
+              `Entered banned world ${data.world.name} (Mods Only · banned by ${data.bannedWorld.bannedBy})`,
+              'warn',
+            );
+            setChatMessages((prev) => [
+              ...prev.slice(-60),
+              {
+                id: `sys_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                sender: 'System',
+                text: `[MOD] You entered banned world ${data.world.name} (banned by ${data.bannedWorld.bannedBy}: ${data.bannedWorld.reason}). Only Studio Mods can enter. Type /unbanworld ${data.world.name} to unban.`,
+                kind: 'system',
+                timestamp: Date.now(),
+              },
+            ]);
+          } else {
+            showToast(`Entered world ${data.world.name}`, 'info');
+          }
+          recordQuestEvent('visit_worlds', 1, data.world.name);
+          loadWorldList();
+          void loadClansData();
+          return;
+        } catch {
+          // Fall through seamlessly into Offline Sandbox mode only when server is unreachable
+        }
+      }
+
+      const localWorld = getOrCreateLocalWorld(worldName);
+      setOfflineSandbox(true);
+      setRemotePlayers([]);
+      setWorld(localWorld);
+      setWorldList(listLocalWorlds());
+      setActiveModal('none');
+      setPhase('PLAYING');
+      gameAudio.playPortal();
+      showToast(`Entered ${localWorld.name} (Syncing Multiplayer...)`, 'info');
+      recordQuestEvent('visit_worlds', 1, localWorld.name);
+    },
+    [authToken, flushWorldSave, loadClansData, loadWorldList, recordQuestEvent, showToast],
+  );
+
+  const handleStartFromPortal = useCallback(
+    (authPlayer: PlayerProfile | null, token: string | null, startWorld = 'WINTER') => {
+      if (authPlayer && token) {
+        setPlayer(authPlayer);
+        setAuthToken(token);
+        try {
+          localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ token, player: authPlayer }));
+        } catch {
+          // ignore
+        }
+      }
+      setOfflineSandbox(false);
+      void enterWorld(startWorld, false);
+    },
+    [enterWorld],
+  );
+
   const appendSystemChat = useCallback((text: string) => {
     setChatMessages((prev) => [
       ...prev.slice(-60),
@@ -603,8 +765,12 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [superBanner]);
 
+  const inWorldSession = phase !== 'TITLE_MENU';
+  const inWorldSessionRef = useRef<boolean>(inWorldSession);
+  inWorldSessionRef.current = inWorldSession;
+
   useEffect(() => {
-    if (phase === 'TITLE_MENU' || !world?.name || !isOnline || offlineSandbox) {
+    if (!inWorldSession || !world?.name || !isOnline || offlineSandbox) {
       if (wsRef.current) {
         try {
           wsRef.current.close();
@@ -613,7 +779,7 @@ export default function App() {
         }
         wsRef.current = null;
       }
-      if (phase === 'TITLE_MENU') {
+      if (!inWorldSession) {
         setRemotePlayers([]);
         setChatMessages([]);
         setChatBubbles({});
@@ -624,11 +790,16 @@ export default function App() {
     const worldName = world.name;
     let disposed = false;
     let es: EventSource | null = null;
+    let sseOpen = false;
     let ws: WebSocket | null = null;
     let wsPingTimer: number | null = null;
     let wsRetryTimer: number | null = null;
+    let sseRetryTimer: number | null = null;
+    let esCloseDelayTimer: number | null = null;
+    let fallbackPollTimer: number | null = null;
     let wsRetryAttempt = 0;
     let lastResyncAt = 0;
+    let lastHttpPresenceAt = 0;
 
     const applyWorldDelta = (prev: WorldData | null, delta: WorldDeltaPayload): WorldData | null => {
       if (!prev || prev.name !== delta.worldName) return prev;
@@ -673,8 +844,16 @@ export default function App() {
     const handleRealtimeEvent = (eventName: string, parsed: Record<string, unknown>) => {
       if (disposed || !parsed) return;
       missedHeartbeatsRef.current = 0;
+      lastNetworkOkAtRef.current = Date.now();
 
-      if (eventName === 'pong') return;
+      if (eventName === 'pong') {
+        if (Array.isArray(parsed.players)) {
+          setRemotePlayers(
+            (parsed.players as RemotePlayerState[]).filter((p) => p.id !== clientIdRef.current),
+          );
+        }
+        return;
+      }
 
       if (eventName === 'players') {
         if (Array.isArray(parsed.players)) {
@@ -767,7 +946,7 @@ export default function App() {
         setChatMessages((prev) =>
           prev.some((m) => m.id === msg.id) ? prev : [...prev.slice(-59), msg],
         );
-        if (msg.sender !== 'Clan' && msg.sender.toLowerCase() !== playerSnapshotRef.current.username.toLowerCase()) {
+        if (msg.sender !== 'Clan' && msg.sender !== 'Guild' && msg.sender.toLowerCase() !== playerSnapshotRef.current.username.toLowerCase()) {
           gameAudio.playPlace();
         }
         return;
@@ -789,7 +968,7 @@ export default function App() {
           setClanChatMessages([]);
           setChatChannel('world');
           if (typeof parsed.kickedBy === 'string') {
-            showToast(`Removed from clan by ${parsed.kickedBy}.`, 'warn');
+            showToast(`Removed from guild by ${parsed.kickedBy}.`, 'warn');
           }
         }
         void loadClansData();
@@ -866,6 +1045,20 @@ export default function App() {
         const kickedWorld = typeof parsed.world === 'string' ? parsed.world : worldName;
         setActiveModal('none');
         setWrenchTarget(null);
+        if (parsed.kind === 'world_ban') {
+          showToast(
+            `World ${kickedWorld} was banned by ${typeof parsed.by === 'string' ? parsed.by : 'Mod'}${
+              typeof parsed.reason === 'string' && parsed.reason ? ` (${parsed.reason})` : ''
+            }!`,
+            'warn',
+          );
+          if (kickedWorld !== 'START') {
+            void enterWorld('START');
+          } else {
+            setPhase('TITLE_MENU');
+          }
+          return;
+        }
         showToast(
           `Kicked from ${kickedWorld} by ${typeof parsed.by === 'string' ? parsed.by : 'player'}.`,
           'warn',
@@ -878,6 +1071,37 @@ export default function App() {
         return;
       }
 
+      if (eventName === 'force_warp') {
+        const dest = typeof parsed.world === 'string' ? parsed.world : 'START';
+        const by = typeof parsed.by === 'string' ? parsed.by : 'Staff';
+        setActiveModal('none');
+        setWrenchTarget(null);
+        showToast(`Mod ${by} pulled you to ${dest}!`, 'info');
+        void enterWorld(dest);
+        return;
+      }
+
+      if (eventName === 'mod_warn') {
+        const by = typeof parsed.by === 'string' ? parsed.by : 'Staff';
+        const warnMsg = typeof parsed.message === 'string' ? parsed.message : 'Follow game rules.';
+        showToast(`[STAFF WARNING · ${by}]: ${warnMsg}`, 'warn');
+        appendSystemChat(`[STAFF WARNING from ${by}]: ${warnMsg}`);
+        return;
+      }
+
+      if (eventName === 'profile_sync') {
+        const synced = parsed.player as PlayerProfile | undefined;
+        if (synced) {
+          handleUpdateProfile(() => synced, true);
+        }
+        if (typeof parsed.notice === 'string' && parsed.notice) {
+          gameAudio.playGem();
+          showToast(parsed.notice, 'good');
+          appendSystemChat(parsed.notice);
+        }
+        return;
+      }
+
       if (eventName === 'force_kill') {
         setRespawnCounter((c) => c + 1);
         setHp(3);
@@ -886,11 +1110,66 @@ export default function App() {
           `Mod ${typeof parsed.by === 'string' ? parsed.by : 'Staff'} zapped you back to the White Door!`,
           'warn',
         );
+        return;
+      }
+
+      if (eventName === 'trade_invite') {
+        const tradeObj = parsed.trade as TradeSessionState | undefined;
+        const from = typeof parsed.from === 'string' ? parsed.from : tradeObj?.a?.username || '';
+        if (tradeObj?.id && from) {
+          setIncomingTradeInvite({
+            tradeId: tradeObj.id,
+            from,
+            expiresAt: Date.now() + 60000,
+          });
+          gameAudio.playPlace();
+          showToast(`${from} invited you to Trade!`, 'info');
+        }
+        return;
+      }
+
+      if (eventName === 'trade_state') {
+        const tradeObj = parsed.trade as TradeSessionState | undefined;
+        if (tradeObj?.id) {
+          setIncomingTradeInvite(null);
+          setWrenchTarget(null);
+          setActiveTrade(tradeObj);
+        }
+        return;
+      }
+
+      if (eventName === 'trade_closed') {
+        setActiveTrade(null);
+        setIncomingTradeInvite(null);
+        const reason = typeof parsed.reason === 'string' ? parsed.reason : '';
+        if (reason) {
+          showToast(reason, parsed.completed ? 'good' : 'info');
+        }
+        return;
+      }
+
+      if (eventName === 'friend_request') {
+        const from = typeof parsed.from === 'string' ? parsed.from : '';
+        const synced = parsed.player as PlayerProfile | undefined;
+        if (synced) {
+          handleUpdateProfile(() => synced, true);
+        }
+        if (from) {
+          setIncomingFriendInvite({
+            from,
+            expiresAt: Date.now() + 60000,
+          });
+          gameAudio.playPlace();
+          showToast(`${from} sent you a Friend Request!`, 'info');
+        }
       }
     };
 
-    const announcePresenceHttp = () => {
+    const announcePresenceHttp = (force = false) => {
       if (disposed) return;
+      const now = Date.now();
+      if (!force && now - lastHttpPresenceAt < 750) return;
+      lastHttpPresenceAt = now;
       const snap = playerSnapshotRef.current;
       const pos = playerPosRef.current;
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -912,7 +1191,10 @@ export default function App() {
       })
         .then((r) => (r.ok ? r.json().catch(() => null) : null))
         .then((data) => {
-          if (!disposed && Array.isArray(data?.players)) {
+          if (disposed || !data?.ok) return;
+          lastNetworkOkAtRef.current = Date.now();
+          missedHeartbeatsRef.current = 0;
+          if (Array.isArray(data.players)) {
             setRemotePlayers(
               (data.players as RemotePlayerState[]).filter((p) => p.id !== clientIdRef.current),
             );
@@ -933,11 +1215,24 @@ export default function App() {
         .then((r) => (r.ok ? r.json().catch(() => null) : null))
         .then((data) => {
           if (disposed || !data?.world || data.world.name !== worldName) return;
+          lastNetworkOkAtRef.current = Date.now();
+          missedHeartbeatsRef.current = 0;
           setWorld(data.world);
           if (Array.isArray(data.players)) {
             setRemotePlayers(
               (data.players as RemotePlayerState[]).filter((p) => p.id !== clientIdRef.current),
             );
+          }
+          if (Array.isArray(data.chatHistory)) {
+            setChatMessages((prev) => {
+              const byId = new Map<string, ChatMessage>();
+              for (const m of [...prev, ...(data.chatHistory as ChatMessage[])]) {
+                byId.set(m.id, m);
+              }
+              return Array.from(byId.values())
+                .sort((a, b) => a.timestamp - b.timestamp)
+                .slice(-60);
+            });
           }
         })
         .catch(() => {});
@@ -958,13 +1253,25 @@ export default function App() {
       'super_broadcast',
       'force_kick',
       'force_kill',
+      'force_warp',
+      'mod_warn',
+      'profile_sync',
+      'trade_invite',
+      'trade_state',
+      'trade_closed',
+      'friend_request',
     ];
 
     const startSseFallback = () => {
       if (disposed || es) return;
+      if (sseRetryTimer) {
+        window.clearTimeout(sseRetryTimer);
+        sseRetryTimer = null;
+      }
       const snap = playerSnapshotRef.current;
+      const tokenParam = authToken && !authToken.startsWith('local_') ? `&token=${encodeURIComponent(authToken)}` : '';
       const streamUrl = apiUrl(
-        `/api/worlds/${encodeURIComponent(worldName)}/stream?clientId=${encodeURIComponent(clientIdRef.current)}&username=${encodeURIComponent(snap.username)}`,
+        `/api/worlds/${encodeURIComponent(worldName)}/stream?clientId=${encodeURIComponent(clientIdRef.current)}&username=${encodeURIComponent(snap.username)}${tokenParam}`,
       );
       const source = new EventSource(streamUrl);
       es = source;
@@ -980,15 +1287,41 @@ export default function App() {
       }
       source.onopen = () => {
         if (disposed) return;
+        sseOpen = true;
         missedHeartbeatsRef.current = 0;
+        lastNetworkOkAtRef.current = Date.now();
         setIsOnline(true);
-        announcePresenceHttp();
+        announcePresenceHttp(true);
         resyncWorldState();
       };
       source.onerror = () => {
         if (disposed) return;
+        sseOpen = false;
+        if (source.readyState === EventSource.CLOSED) {
+          if (es === source) es = null;
+          if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+            if (!sseRetryTimer) {
+              sseRetryTimer = window.setTimeout(() => {
+                sseRetryTimer = null;
+                startSseFallback();
+              }, 2500);
+            }
+          }
+        }
         resyncWorldState();
       };
+    };
+
+    const closeSseGracefully = () => {
+      if (esCloseDelayTimer) {
+        window.clearTimeout(esCloseDelayTimer);
+        esCloseDelayTimer = null;
+      }
+      if (es) {
+        sseOpen = false;
+        es.close();
+        es = null;
+      }
     };
 
     const connectWebSocket = () => {
@@ -997,8 +1330,9 @@ export default function App() {
         window.clearInterval(wsPingTimer);
         wsPingTimer = null;
       }
+      const wsEndpoint = wsRetryAttempt % 2 === 1 ? wsUrl('/api/ws') : wsUrl('/ws');
       try {
-        const socket = new WebSocket(wsUrl('/ws'));
+        const socket = new WebSocket(wsEndpoint);
         ws = socket;
         ws.onopen = () => {
           if (disposed) {
@@ -1008,13 +1342,8 @@ export default function App() {
           wsRetryAttempt = 0;
           wsRef.current = socket;
           missedHeartbeatsRef.current = 0;
+          lastNetworkOkAtRef.current = Date.now();
           setIsOnline(true);
-
-          // Close SSE fallback once live WebSocket takes over so events are never duplicated
-          if (es) {
-            es.close();
-            es = null;
-          }
 
           const snap = playerSnapshotRef.current;
           const pos = playerPosRef.current;
@@ -1034,15 +1363,23 @@ export default function App() {
           );
           resyncWorldState();
 
+          // Close SSE fallback slightly after WS join so the server never sees a zero-transport gap
+          if (es && !esCloseDelayTimer) {
+            esCloseDelayTimer = window.setTimeout(closeSseGracefully, 450);
+          }
+
           wsPingTimer = window.setInterval(() => {
             if (socket.readyState === WebSocket.OPEN) {
               socket.send(JSON.stringify({ type: 'ping' }));
             }
-          }, 7000);
+          }, 5000);
         };
 
         ws.onmessage = (ev) => {
           if (disposed) return;
+          if (es && esCloseDelayTimer) {
+            closeSseGracefully();
+          }
           try {
             const frame = JSON.parse(String(ev.data)) as { event?: string; data?: Record<string, unknown> };
             if (frame?.event && frame.data) {
@@ -1061,12 +1398,17 @@ export default function App() {
             window.clearInterval(wsPingTimer);
             wsPingTimer = null;
           }
+          if (esCloseDelayTimer) {
+            window.clearTimeout(esCloseDelayTimer);
+            esCloseDelayTimer = null;
+          }
           if (disposed) return;
           startSseFallback();
+          announcePresenceHttp(true);
           resyncWorldState();
           if (!wsRetryTimer) {
-            const delay = Math.min(10000, 1500 * Math.pow(1.6, wsRetryAttempt));
-            wsRetryAttempt = Math.min(5, wsRetryAttempt + 1);
+            const delay = Math.min(10000, 1200 * Math.pow(1.5, wsRetryAttempt));
+            wsRetryAttempt = Math.min(6, wsRetryAttempt + 1);
             wsRetryTimer = window.setTimeout(() => {
               wsRetryTimer = null;
               connectWebSocket();
@@ -1100,23 +1442,59 @@ export default function App() {
           }),
         );
       } else {
-        announcePresenceHttp();
+        announcePresenceHttp(true);
         connectWebSocket();
       }
     };
 
+    const sendLeaveBeacon = () => {
+      const leaveUrl = apiUrl(`/api/worlds/${encodeURIComponent(worldName)}/leave`);
+      const payload = JSON.stringify({ clientId: clientIdRef.current });
+      try {
+        if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+          navigator.sendBeacon(leaveUrl, payload);
+          return;
+        }
+      } catch {
+        // fallback to keepalive fetch
+      }
+      fetch(leaveUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload,
+        keepalive: true,
+      }).catch(() => {});
+    };
+
     startSseFallback();
-    announcePresenceHttp();
+    announcePresenceHttp(true);
     connectWebSocket();
+
+    // Active HTTP fallback sync when WebSocket is unavailable or behind strict proxies
+    fallbackPollTimer = window.setInterval(() => {
+      if (disposed) return;
+      const wsOpen = Boolean(wsRef.current && wsRef.current.readyState === WebSocket.OPEN);
+      if (wsOpen) return;
+      announcePresenceHttp(true);
+      if (!sseOpen || Date.now() - lastResyncAt >= 2400) {
+        resyncWorldState();
+      }
+    }, 1100);
+
     window.addEventListener('focus', onVisibilityOrFocus);
     document.addEventListener('visibilitychange', onVisibilityOrFocus);
+    window.addEventListener('pagehide', sendLeaveBeacon);
 
     return () => {
       disposed = true;
       window.removeEventListener('focus', onVisibilityOrFocus);
       document.removeEventListener('visibilitychange', onVisibilityOrFocus);
+      window.removeEventListener('pagehide', sendLeaveBeacon);
       if (wsPingTimer) window.clearInterval(wsPingTimer);
       if (wsRetryTimer) window.clearTimeout(wsRetryTimer);
+      if (sseRetryTimer) window.clearTimeout(sseRetryTimer);
+      if (esCloseDelayTimer) window.clearTimeout(esCloseDelayTimer);
+      if (fallbackPollTimer) window.clearInterval(fallbackPollTimer);
       if (es) es.close();
       if (ws) {
         try {
@@ -1128,8 +1506,11 @@ export default function App() {
       if (wsRef.current === ws) {
         wsRef.current = null;
       }
+      if (!inWorldSessionRef.current || !activeWorldNameRef.current || activeWorldNameRef.current !== worldName) {
+        sendLeaveBeacon();
+      }
     };
-  }, [enterWorld, handleUpdateProfile, isOnline, loadClansData, offlineSandbox, phase, player.username, showToast, world?.name]);
+  }, [enterWorld, handleUpdateProfile, inWorldSession, isOnline, loadClansData, offlineSandbox, player.username, showToast, world?.name]);
 
   const handlePositionBroadcast = useCallback(
     (x: number, y: number, facing: 1 | -1, punching = false) => {
@@ -1148,6 +1529,7 @@ export default function App() {
               skinColor: player.skinColor,
             }),
           );
+          lastNetworkOkAtRef.current = Date.now();
           return;
         } catch {
           // fallback to HTTP presence below
@@ -1157,7 +1539,8 @@ export default function App() {
       if (authToken && !authToken.startsWith('local_')) {
         headers.Authorization = `Bearer ${authToken}`;
       }
-      fetch(apiUrl(`/api/worlds/${encodeURIComponent(world.name)}/presence`), {
+      const targetWorld = world.name;
+      fetch(apiUrl(`/api/worlds/${encodeURIComponent(targetWorld)}/presence`), {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -1170,9 +1553,22 @@ export default function App() {
           wearables: player.wearables,
           skinColor: player.skinColor,
         }),
-      }).catch(() => {
-        // Presence updates are best-effort; heartbeat manages offline state
-      });
+      })
+        .then((r) => (r.ok ? r.json().catch(() => null) : null))
+        .then((data) => {
+          if (data?.ok && activeWorldNameRef.current === targetWorld) {
+            lastNetworkOkAtRef.current = Date.now();
+            missedHeartbeatsRef.current = 0;
+            if (Array.isArray(data.players)) {
+              setRemotePlayers(
+                (data.players as RemotePlayerState[]).filter((p) => p.id !== clientIdRef.current),
+              );
+            }
+          }
+        })
+        .catch(() => {
+          // Presence updates are best-effort; heartbeat manages offline state
+        });
     },
     [authToken, world?.name, isOnline, offlineSandbox, player.username, player.wearables, player.skinColor],
   );
@@ -1543,8 +1939,8 @@ export default function App() {
       gameAudio.playLock();
       showToast(
         grant
-          ? `Shared ${world.name} World Lock access with your clan!`
-          : `Revoked clan access from ${world.name}.`,
+          ? `Shared ${world.name} World Lock access with your guild!`
+          : `Revoked guild access from ${world.name}.`,
         grant ? 'good' : 'info',
       );
     },
@@ -1554,10 +1950,15 @@ export default function App() {
   const handleCreateClan = useCallback(
     async (name: string, tag: string, description: string) => {
       if (!authToken || authToken.startsWith('local_') || offlineSandbox) {
-        showToast('Sign in online to create a clan.', 'warn');
+        showToast('Sign in online to create a guild.', 'warn');
+        return;
+      }
+      if ((player.gems || 0) < 25000) {
+        showToast('You need 25,000 Gems to create a Guild!', 'warn');
         return;
       }
       try {
+        await flushProfileSync();
         const res = await fetch(apiUrl('/api/clans/create'), {
           method: 'POST',
           headers: {
@@ -1568,7 +1969,7 @@ export default function App() {
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-          showToast(data.error || 'Could not create clan.', 'warn');
+          showToast(data.error || 'Could not create guild.', 'warn');
           return;
         }
         setMyClan(data.clan || null);
@@ -1579,19 +1980,19 @@ export default function App() {
           handleUpdateProfile(() => data.player, true);
         }
         gameAudio.playGem();
-        showToast(`Founded [${data.clan?.tag}] ${data.clan?.name}!`, 'good');
+        showToast(`Founded [${data.clan?.tag}] ${data.clan?.name} (-25,000 Gems)!`, 'good');
         void loadClansData();
       } catch {
-        showToast('Could not reach clan server.', 'warn');
+        showToast('Could not reach guild server.', 'warn');
       }
     },
-    [authToken, handleUpdateProfile, loadClansData, offlineSandbox, showToast],
+    [authToken, flushProfileSync, handleUpdateProfile, loadClansData, offlineSandbox, player.gems, showToast],
   );
 
   const handleJoinClan = useCallback(
     async (clanId: string) => {
       if (!authToken || authToken.startsWith('local_') || offlineSandbox) {
-        showToast('Sign in online to join a clan.', 'warn');
+        showToast('Sign in online to join a guild.', 'warn');
         return;
       }
       try {
@@ -1604,7 +2005,7 @@ export default function App() {
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-          showToast(data.error || 'Could not join clan.', 'warn');
+          showToast(data.error || 'Could not join guild.', 'warn');
           return;
         }
         setMyClan(data.clan || null);
@@ -1618,7 +2019,7 @@ export default function App() {
         showToast(`Joined [${data.clan?.tag}] ${data.clan?.name}!`, 'good');
         void loadClansData();
       } catch {
-        showToast('Could not join clan right now.', 'warn');
+        showToast('Could not join guild right now.', 'warn');
       }
     },
     [authToken, handleUpdateProfile, loadClansData, offlineSandbox, showToast],
@@ -1636,7 +2037,7 @@ export default function App() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        showToast(data.error || 'Could not leave clan.', 'warn');
+        showToast(data.error || 'Could not leave guild.', 'warn');
         return;
       }
       setMyClan(null);
@@ -1645,10 +2046,10 @@ export default function App() {
       if (data.player) {
         handleUpdateProfile(() => data.player, true);
       }
-      showToast(data.disbanded ? 'Clan disbanded.' : 'Left your clan.', 'info');
+      showToast(data.disbanded ? 'Guild disbanded.' : 'Left your guild.', 'info');
       void loadClansData();
     } catch {
-      showToast('Could not leave clan right now.', 'warn');
+      showToast('Could not leave guild right now.', 'warn');
     }
   }, [authToken, handleUpdateProfile, loadClansData, offlineSandbox, showToast]);
 
@@ -1670,14 +2071,14 @@ export default function App() {
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-          showToast(data.error || 'Clan action failed.', 'warn');
+          showToast(data.error || 'Guild action failed.', 'warn');
           return;
         }
         if (data.clan) setMyClan(data.clan);
-        showToast('Updated clan!', 'good');
+        showToast('Updated guild!', 'good');
         void loadClansData();
       } catch {
-        showToast('Could not update clan right now.', 'warn');
+        showToast('Could not update guild right now.', 'warn');
       }
     },
     [authToken, loadClansData, offlineSandbox, showToast],
@@ -1688,7 +2089,7 @@ export default function App() {
       const cleaned = text.trim();
       if (!cleaned) return;
       if (!authToken || authToken.startsWith('local_') || offlineSandbox) {
-        appendSystemChat('Sign in online and join a clan to use cross-world Clan Chat.');
+        appendSystemChat('Sign in online and join a guild to use cross-world Guild Chat.');
         return;
       }
       try {
@@ -1702,10 +2103,10 @@ export default function App() {
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-          appendSystemChat(data.error || 'Could not send clan message.');
+          appendSystemChat(data.error || 'Could not send guild message.');
         }
       } catch {
-        appendSystemChat('Could not send clan message right now.');
+        appendSystemChat('Could not send guild message right now.');
       }
     },
     [appendSystemChat, authToken, offlineSandbox, world?.name],
@@ -2046,6 +2447,454 @@ export default function App() {
     [authToken, flushWorldSave, handleUpdateWorldSettings, offlineSandbox, player.username, showToast, world],
   );
 
+  const handleClaimDailyLogin = useCallback(async () => {
+    const todayKey = getUtcDateKey();
+    if (!authToken || authToken.startsWith('local_') || offlineSandbox) {
+      const daily = normalizePlayerDailyState(playerSnapshotRef.current.daily, todayKey);
+      if (daily.lastLoginClaimDate === todayKey) {
+        showToast('You already claimed today’s Daily Login Bonus!', 'info');
+        return;
+      }
+      const dayNumber = getNextLoginDayNumber(daily, todayKey);
+      const reward = DAILY_LOGIN_REWARDS[dayNumber - 1] || DAILY_LOGIN_REWARDS[0];
+      daily.loginStreak = dayNumber;
+      daily.lastLoginClaimDate = todayKey;
+      handleUpdateProfile((prev) => {
+        const nextInv = { ...prev.inventory };
+        for (const ri of reward.rewardItems) {
+          nextInv[ri.itemId] = (nextInv[ri.itemId] || 0) + ri.qty;
+        }
+        return {
+          ...prev,
+          gems: prev.gems + reward.rewardGems,
+          inventory: nextInv,
+          daily,
+        };
+      });
+      gameAudio.playQuestReward();
+      showToast(`Claimed Day ${dayNumber} Bonus (+${reward.rewardGems} Gems)!`, 'good');
+      return;
+    }
+
+    try {
+      await flushProfileSync();
+      await flushQuestProgress();
+      const res = await fetch(apiUrl('/api/quests/daily-login'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.error || 'Could not claim Daily Login Bonus.', 'warn');
+        return;
+      }
+      if (data.player) {
+        handleUpdateProfile(() => data.player, true);
+      }
+      gameAudio.playQuestReward();
+      showToast(
+        `Claimed Day ${data.dayNumber} Bonus (+${data.reward?.rewardGems || 0} Gems)!`,
+        'good',
+      );
+    } catch {
+      showToast('Could not reach quests server.', 'warn');
+    }
+  }, [authToken, flushProfileSync, flushQuestProgress, handleUpdateProfile, offlineSandbox, showToast]);
+
+  const handleClaimQuest = useCallback(
+    async (questId: string) => {
+      const todayKey = getUtcDateKey();
+      if (!authToken || authToken.startsWith('local_') || offlineSandbox) {
+        const daily = normalizePlayerDailyState(playerSnapshotRef.current.daily, todayKey);
+        const quest = generateDailyQuestsForDate(todayKey).find((q) => q.id === questId);
+        if (!quest) return;
+        const prog =
+          quest.kind === 'visit_worlds'
+            ? Math.max(daily.progress.visit_worlds || 0, daily.visitedWorlds.length)
+            : daily.progress[quest.kind] || 0;
+        if (daily.claimedQuestIds.includes(quest.id)) {
+          showToast('Quest reward already claimed today!', 'info');
+          return;
+        }
+        if (prog < quest.target) {
+          showToast(`Progress needed: ${prog}/${quest.target}.`, 'warn');
+          return;
+        }
+        daily.claimedQuestIds.push(quest.id);
+        handleUpdateProfile((prev) => {
+          const nextInv = { ...prev.inventory };
+          for (const ri of quest.rewardItems) {
+            nextInv[ri.itemId] = (nextInv[ri.itemId] || 0) + ri.qty;
+          }
+          return {
+            ...prev,
+            gems: prev.gems + quest.rewardGems,
+            inventory: nextInv,
+            daily,
+          };
+        });
+        gameAudio.playQuestReward();
+        showToast(`Completed "${quest.title}" (+${quest.rewardGems} Gems)!`, 'good');
+        return;
+      }
+
+      try {
+        await flushProfileSync();
+        await flushQuestProgress();
+        const res = await fetch(apiUrl('/api/quests/claim'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({ questId }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || 'Could not claim quest reward.', 'warn');
+          return;
+        }
+        if (data.player) {
+          handleUpdateProfile(() => data.player, true);
+        }
+        gameAudio.playQuestReward();
+        showToast(
+          `Completed "${data.quest?.title || 'Daily Quest'}" (+${data.quest?.rewardGems || 0} Gems)!`,
+          'good',
+        );
+      } catch {
+        showToast('Could not claim quest reward right now.', 'warn');
+      }
+    },
+    [authToken, flushProfileSync, flushQuestProgress, handleUpdateProfile, offlineSandbox, showToast],
+  );
+
+  const handleClaimAllBonus = useCallback(async () => {
+    const todayKey = getUtcDateKey();
+    if (!authToken || authToken.startsWith('local_') || offlineSandbox) {
+      const daily = normalizePlayerDailyState(playerSnapshotRef.current.daily, todayKey);
+      const quests = generateDailyQuestsForDate(todayKey);
+      if (daily.allBonusClaimed || !quests.every((q) => daily.claimedQuestIds.includes(q.id))) {
+        showToast('Complete and claim all 4 daily quests first!', 'warn');
+        return;
+      }
+      daily.allBonusClaimed = true;
+      handleUpdateProfile((prev) => {
+        const nextInv = { ...prev.inventory };
+        for (const ri of ALL_QUESTS_BONUS_REWARD.rewardItems) {
+          nextInv[ri.itemId] = (nextInv[ri.itemId] || 0) + ri.qty;
+        }
+        return {
+          ...prev,
+          gems: prev.gems + ALL_QUESTS_BONUS_REWARD.rewardGems,
+          inventory: nextInv,
+          daily,
+        };
+      });
+      gameAudio.playQuestReward();
+      showToast('Opened Daily Master Chest (+300 Gems & 1 World Lock)!', 'good');
+      return;
+    }
+
+    try {
+      await flushProfileSync();
+      await flushQuestProgress();
+      const res = await fetch(apiUrl('/api/quests/claim-all-bonus'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.error || 'Could not open Daily Master Chest.', 'warn');
+        return;
+      }
+      if (data.player) {
+        handleUpdateProfile(() => data.player, true);
+      }
+      gameAudio.playQuestReward();
+      showToast('Opened Daily Master Chest (+300 Gems & 1 World Lock)!', 'good');
+    } catch {
+      showToast('Could not open Daily Master Chest right now.', 'warn');
+    }
+  }, [authToken, flushProfileSync, flushQuestProgress, handleUpdateProfile, offlineSandbox, showToast]);
+
+  const handleRequestTrade = useCallback(
+    async (targetUsername: string) => {
+      if (!authToken || authToken.startsWith('local_') || offlineSandbox) {
+        showToast('Sign in online with a registered account to trade.', 'warn');
+        return;
+      }
+      try {
+        await flushProfileSync();
+        const res = await fetch(apiUrl('/api/trade/request'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({ targetUsername }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || `Could not invite ${targetUsername} to trade.`, 'warn');
+          return;
+        }
+        showToast(`Sent trade request to ${targetUsername}! Waiting for response...`, 'info');
+      } catch {
+        showToast('Could not reach trade service right now.', 'warn');
+      }
+    },
+    [authToken, flushProfileSync, offlineSandbox, showToast],
+  );
+
+  const handleRespondTrade = useCallback(
+    async (tradeId: string, accept: boolean) => {
+      setIncomingTradeInvite(null);
+      if (!authToken || authToken.startsWith('local_')) return;
+      try {
+        if (accept) await flushProfileSync();
+        const res = await fetch(apiUrl('/api/trade/respond'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({ tradeId, accept }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || 'Trade request expired.', 'warn');
+          return;
+        }
+        if (accept && data.trade) {
+          setWrenchTarget(null);
+          setActiveTrade(data.trade);
+        }
+      } catch {
+        showToast('Failed to respond to trade.', 'warn');
+      }
+    },
+    [authToken, flushProfileSync, showToast],
+  );
+
+  const handleUpdateTrade = useCallback(
+    async (items: Record<string, number>, gems: number) => {
+      if (!activeTrade || !authToken || authToken.startsWith('local_')) return;
+      try {
+        const res = await fetch(apiUrl('/api/trade/update'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({ tradeId: activeTrade.id, items, gems }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || 'Could not update trade offer.', 'warn');
+          return;
+        }
+        if (data.trade) setActiveTrade(data.trade);
+      } catch {
+        showToast('Trade sync failed.', 'warn');
+      }
+    },
+    [activeTrade, authToken, showToast],
+  );
+
+  const handleConfirmTrade = useCallback(async () => {
+    if (!activeTrade || !authToken || authToken.startsWith('local_')) return;
+    try {
+      const res = await fetch(apiUrl('/api/trade/confirm'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ tradeId: activeTrade.id }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.error || 'Could not confirm trade.', 'warn');
+        return;
+      }
+      if (data.completed) {
+        if (data.player) handleUpdateProfile(() => data.player, true);
+        setActiveTrade(null);
+        gameAudio.playGem();
+        showToast('Trade completed!', 'good');
+      } else if (data.trade) {
+        setActiveTrade(data.trade);
+      }
+    } catch {
+      showToast('Could not confirm trade right now.', 'warn');
+    }
+  }, [activeTrade, authToken, handleUpdateProfile, showToast]);
+
+  const handleCancelTrade = useCallback(async () => {
+    if (!activeTrade) return;
+    const tid = activeTrade.id;
+    setActiveTrade(null);
+    if (!authToken || authToken.startsWith('local_')) return;
+    await fetch(apiUrl('/api/trade/cancel'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`,
+      },
+      body: JSON.stringify({ tradeId: tid }),
+    }).catch(() => {});
+  }, [activeTrade, authToken]);
+
+  const handleFriendAction = useCallback(
+    async (targetUsername: string, currentState: 'none' | 'incoming' | 'friends') => {
+      if (!authToken || authToken.startsWith('local_') || offlineSandbox) {
+        showToast('Sign in online with a registered account to add friends.', 'warn');
+        return;
+      }
+      try {
+        const endpoint =
+          currentState === 'friends'
+            ? '/api/friends/remove'
+            : currentState === 'incoming'
+            ? '/api/friends/respond'
+            : '/api/friends/request';
+        const body =
+          currentState === 'incoming'
+            ? { fromUsername: targetUsername, accept: true }
+            : { targetUsername };
+        const res = await fetch(apiUrl(endpoint), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || 'Could not update friend list.', 'warn');
+          return;
+        }
+        if (data.player) {
+          handleUpdateProfile(() => data.player, true);
+        }
+        if (currentState === 'friends') {
+          showToast(`Removed ${targetUsername} from your friends.`, 'info');
+        } else if (data.status === 'accepted' || currentState === 'incoming') {
+          gameAudio.playGem();
+          showToast(`You and ${targetUsername} are now friends!`, 'good');
+        } else if (data.status === 'pending') {
+          showToast(`Friend request to ${targetUsername} is already pending.`, 'info');
+        } else {
+          gameAudio.playPlace();
+          showToast(`Sent friend request to ${targetUsername}!`, 'good');
+        }
+      } catch {
+        showToast('Could not reach friend service right now.', 'warn');
+      }
+    },
+    [authToken, handleUpdateProfile, offlineSandbox, showToast],
+  );
+
+  const handleRespondFriend = useCallback(
+    async (fromUsername: string, accept: boolean) => {
+      setIncomingFriendInvite(null);
+      if (!authToken || authToken.startsWith('local_')) return;
+      try {
+        const res = await fetch(apiUrl('/api/friends/respond'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({ fromUsername, accept }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (data.player) {
+          handleUpdateProfile(() => data.player, true);
+        }
+        if (res.ok && accept) {
+          gameAudio.playGem();
+          showToast(`Added ${fromUsername} as a friend!`, 'good');
+        }
+      } catch {
+        // ignore
+      }
+    },
+    [authToken, handleUpdateProfile, showToast],
+  );
+
+  const handleWarpMainWorld = useCallback(
+    async (targetUsername: string) => {
+      try {
+        const headers: Record<string, string> = {};
+        if (authToken && !authToken.startsWith('local_')) {
+          headers.Authorization = `Bearer ${authToken}`;
+        }
+        const res = await fetch(
+          apiUrl(`/api/player/${encodeURIComponent(targetUsername)}/main-world`),
+          { headers, cache: 'no-store' },
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || `Could not warp to ${targetUsername}'s main world.`, 'warn');
+          return;
+        }
+        const dest = typeof data.mainWorld === 'string' && data.mainWorld ? data.mainWorld : 'START';
+        if (dest === world?.name) {
+          showToast(`You are already in ${targetUsername}'s main world (${dest}).`, 'info');
+          return;
+        }
+        showToast(`Warping to ${targetUsername}'s main world (${dest})...`, 'info');
+        await enterWorld(dest);
+      } catch {
+        showToast(`Could not find ${targetUsername}'s main world right now.`, 'warn');
+      }
+    },
+    [authToken, enterWorld, showToast, world?.name],
+  );
+
+  const handleReportPlayer = useCallback(
+    async (targetUsername: string, reason: string, note: string): Promise<boolean> => {
+      try {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (authToken && !authToken.startsWith('local_')) {
+          headers.Authorization = `Bearer ${authToken}`;
+        }
+        const res = await fetch(apiUrl('/api/report'), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            reporterUsername: player.username,
+            targetUsername,
+            worldName: world?.name || 'START',
+            reason,
+            note,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || 'Could not submit report.', 'warn');
+          return false;
+        }
+        showToast(`Report against ${targetUsername} sent to Studio Mods. Thank you!`, 'good');
+        appendSystemChat(`Submitted report against ${targetUsername} (${reason}).`);
+        return true;
+      } catch {
+        showToast('Could not submit report right now.', 'warn');
+        return false;
+      }
+    },
+    [appendSystemChat, authToken, player.username, showToast, world?.name],
+  );
+
   const handleChatInput = useCallback(
     async (rawText: string) => {
       if (!world) return;
@@ -2065,15 +2914,250 @@ export default function App() {
         const args = spaceIdx === -1 ? '' : trimmed.slice(spaceIdx + 1).trim();
 
         if (cmd === 'help' || cmd === '?') {
-          const baseCmds =
-            '/warp <world>, /clan, /c <clan msg>, /who, /staff, /kick <name>, /msg <name> <text>, /r <text>, /me <action>, /sb <text>, /dance, /wave, /cheer, /laugh, /cry, /afk, /love, /drop [qty], /trash [qty], /gems, /spawn, /clear';
-          const modCmds = isMod
-            ? ' | Mod: /find <item> [qty], /ban <name> [reason], /unban <name>, /mute <name> [mins], /unmute <name>, /kill <name>'
-            : '';
-          appendSystemChat(`Commands: ${baseCmds}${modCmds}`);
+          const topic = args.toLowerCase();
+          if (topic === 'guild' || topic === 'guilds' || topic === 'g') {
+            appendSystemChat(
+              'Guild Commands: /guild (panel), /g <msg>, /gonline, /ginfo, /gcreate <TAG> <NAME>, /gjoin <TAG|NAME>, /gleave, /gpromote <name>, /gdemote <name>, /gkick <name>, /gdesc <text>',
+            );
+            return;
+          }
+          if (topic === 'mod' || topic === 'mods' || topic === 'staff') {
+            if (!isMod) {
+              appendSystemChat('Mod commands are restricted to Studio Mods (Mailbox / Bitdawn). Type /help for Player & Guild commands.');
+              return;
+            }
+            appendSystemChat(
+              'Mod Commands: /banworld <world> [reason], /unbanworld <world>, /bannedworlds, /reports, /ban <name> [reason], /unban <name>, /mute <name> [mins], /unmute <name>, /kill <name>, /pull <name>, /goto <name>, /warn <name> <msg>, /announce <msg>, /givegems <name> <amt>, /find <item> [qty], /clearworlddrops, /inspect <name>',
+            );
+            return;
+          }
+          appendSystemChat(
+            'Player: /quests, /daily, /trade <name>, /friends, /addfriend <name>, /warp <world>, /home, /who, /staff, /locks, /pos, /stats, /gems, /msg <name> <text>, /r <text>, /me <act>, /sb <text>, /kick <name>, /drop [qty|all], /trash [qty|all], /spawn, /color, /worlds, /shop, /bag, /recipes, /clear | Emotes: /dance, /wave, /cheer, /laugh, /cry, /afk, /love, /sleep, /wink, /shrug, /gg, /flex, /sit',
+          );
+          appendSystemChat(
+            isMod
+              ? 'Guild: /guild, /g <msg>, /gonline, /ginfo, /gcreate, /gjoin, /gleave | Mod: /help mod (includes /banworld, /reports, /pull, /goto, /givegems, /find, /ban, /mute)'
+              : 'Guild: /guild, /g <msg>, /gonline, /ginfo, /gcreate <TAG> <NAME>, /gjoin <TAG|NAME>, /gleave · Type /help guild for more.',
+          );
           return;
         }
-        if (cmd === 'clan' || cmd === 'guild' || cmd === 'c') {
+
+        if (cmd === 'trade') {
+          const target = args.split(/\s+/)[0]?.trim();
+          if (!target) {
+            appendSystemChat('Usage: /trade <username> (or click/wrench any player!)');
+            return;
+          }
+          await handleRequestTrade(target);
+          return;
+        }
+        if (cmd === 'addfriend' || cmd === 'friend') {
+          const target = args.split(/\s+/)[0]?.trim();
+          if (!target) {
+            appendSystemChat('Usage: /addfriend <username>');
+            return;
+          }
+          await handleFriendAction(target, 'none');
+          return;
+        }
+        if (cmd === 'friends' || cmd === 'fl') {
+          if (!authToken || authToken.startsWith('local_') || offlineSandbox) {
+            appendSystemChat('Sign in online to view your Friends list.');
+            return;
+          }
+          try {
+            const res = await fetch(apiUrl('/api/friends'), {
+              headers: { Authorization: `Bearer ${authToken}` },
+              cache: 'no-store',
+            });
+            const data = await res.json().catch(() => ({}));
+            const list: Array<{ username: string; onlineWorld: string | null }> = Array.isArray(data.friends)
+              ? data.friends
+              : [];
+            if (list.length === 0) {
+              appendSystemChat('Friends (0): Click or wrench a player to Add Friend!');
+            } else {
+              appendSystemChat(
+                `Friends (${list.length}): ${list
+                  .map((f) => `${f.username} (${f.onlineWorld ? `@${f.onlineWorld}` : 'Offline'})`)
+                  .join(', ')}`,
+              );
+            }
+          } catch {
+            appendSystemChat('Could not load friends list right now.');
+          }
+          return;
+        }
+
+        if (cmd === 'quests' || cmd === 'quest') {
+          setActiveModal('quests');
+          return;
+        }
+        if (cmd === 'daily' || cmd === 'checkin') {
+          const todayKey = getUtcDateKey();
+          const dailyState = normalizePlayerDailyState(player.daily, todayKey);
+          if (dailyState.lastLoginClaimDate !== todayKey) {
+            await handleClaimDailyLogin();
+          } else {
+            setActiveModal('quests');
+          }
+          return;
+        }
+        if (cmd === 'worlds') {
+          loadWorldList();
+          setActiveModal('worlds');
+          return;
+        }
+        if (cmd === 'shop') {
+          setActiveModal('shop');
+          return;
+        }
+        if (cmd === 'bag' || cmd === 'inv' || cmd === 'inventory') {
+          setActiveModal('bag');
+          return;
+        }
+        if (cmd === 'recipes' || cmd === 'splice' || cmd === 'splices') {
+          setActiveModal('recipes');
+          return;
+        }
+        if (cmd === 'home') {
+          const myOwned = worldList.find(
+            (w) => w.owner && w.owner.toLowerCase() === player.username.toLowerCase() && !w.banned,
+          );
+          await enterWorld(myOwned ? myOwned.name : 'START');
+          return;
+        }
+        if (cmd === 'pos' || cmd === 'coords') {
+          const p = playerPosRef.current;
+          appendSystemChat(
+            `Position in ${world.name}: X=${Math.floor((p.x + 12) / 36)}, Y=${Math.floor((p.y + 18) / 36)}`,
+          );
+          return;
+        }
+        if (cmd === 'locks' || cmd === 'lock' || cmd === 'owner') {
+          const worldOwnerLabel = world.invisibleLock
+            ? isMod || world.owner?.toLowerCase() === player.username.toLowerCase()
+              ? `Invisible Lock (${world.owner})`
+              : 'Open World'
+            : world.owner
+            ? `${world.owner} (Access: ${(world.worldAccess || []).join(', ') || 'None'})`
+            : 'Unclaimed World';
+          appendSystemChat(
+            `World ${world.name} Lock: ${worldOwnerLabel} · Area Locks: ${world.smallLocks.length}`,
+          );
+          return;
+        }
+        if (cmd === 'stats' || cmd === 'profile' || cmd === 'playtime') {
+          const uniqueItems = Object.values(player.inventory).filter((n) => n > 0).length;
+          const guildLabel = myClan ? `[${myClan.tag}] ${myClan.name}` : 'None';
+          appendSystemChat(
+            `${player.username} Stats — Gems: ${player.gems.toLocaleString()} · Guild: ${guildLabel} · Backpack Items: ${uniqueItems} · Splices: ${player.discoveredSplices.length}`,
+          );
+          return;
+        }
+
+        // Guild Commands
+        if (cmd === 'gonline') {
+          if (!authToken || authToken.startsWith('local_') || offlineSandbox) {
+            appendSystemChat('Sign in online and join a guild to check online guildmates.');
+            return;
+          }
+          try {
+            const res = await fetch(apiUrl('/api/clans/online'), {
+              headers: { Authorization: `Bearer ${authToken}` },
+              cache: 'no-store',
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              appendSystemChat(data.error || 'Could not fetch online guild members.');
+              return;
+            }
+            const list: Array<{ username: string; role: string; world: string }> = Array.isArray(data.online)
+              ? data.online
+              : [];
+            if (list.length === 0) {
+              appendSystemChat(`[${data.clan?.tag}] Online (0): No guildmates online right now.`);
+            } else {
+              appendSystemChat(
+                `[${data.clan?.tag}] Online (${list.length}): ${list
+                  .map((m) => `${m.username} (${m.role} @${m.world})`)
+                  .join(', ')}`,
+              );
+            }
+          } catch {
+            appendSystemChat('Could not check online guildmates right now.');
+          }
+          return;
+        }
+        if (cmd === 'ginfo' || cmd === 'glist') {
+          if (!myClan) {
+            appendSystemChat('You are not in a guild. Use /guild or /gcreate <TAG> <NAME>.');
+            return;
+          }
+          const membersSummary = myClan.members
+            .map((m) => `${m.username}${m.role !== 'member' ? ` (${m.role})` : ''}`)
+            .join(', ');
+          appendSystemChat(
+            `Guild [${myClan.tag}] ${myClan.name} (${myClan.members.length}/60) — Leader: ${myClan.leader} — "${myClan.description}" | Members: ${membersSummary}`,
+          );
+          return;
+        }
+        if (cmd === 'gcreate') {
+          const sp = args.indexOf(' ');
+          if (sp <= 0) {
+            appendSystemChat('Usage: /gcreate <TAG> <Guild Name> (Cost: 25,000 Gems)');
+            return;
+          }
+          const tag = args.slice(0, sp).trim();
+          const name = args.slice(sp + 1).trim();
+          await handleCreateClan(name, tag, `${name} guild in Breaworlds 2.`);
+          return;
+        }
+        if (cmd === 'gjoin') {
+          if (!args) {
+            appendSystemChat('Usage: /gjoin <TAG or Guild Name>');
+            return;
+          }
+          const q = args.toLowerCase();
+          const found = allClans.find(
+            (c) => c.tag.toLowerCase() === q || c.name.toLowerCase() === q || c.name.toLowerCase().includes(q),
+          );
+          if (!found) {
+            appendSystemChat(`No guild found matching "${args}". Open /guild to browse.`);
+            return;
+          }
+          await handleJoinClan(found.id);
+          return;
+        }
+        if (cmd === 'gleave') {
+          if (!myClan) {
+            appendSystemChat('You are not currently in a guild.');
+            return;
+          }
+          await handleLeaveClan();
+          return;
+        }
+        if (cmd === 'gpromote' || cmd === 'gdemote' || cmd === 'gkick') {
+          const target = args.split(/\s+/)[0]?.trim();
+          if (!target) {
+            appendSystemChat(`Usage: /${cmd} <username>`);
+            return;
+          }
+          const action =
+            cmd === 'gpromote' ? 'promote' : cmd === 'gdemote' ? 'demote' : 'kick';
+          await handleManageClan({ action, target });
+          return;
+        }
+        if (cmd === 'gdesc') {
+          if (!args) {
+            appendSystemChat('Usage: /gdesc <guild description>');
+            return;
+          }
+          await handleManageClan({ action: 'update_desc', description: args });
+          return;
+        }
+
+        if (cmd === 'clan' || cmd === 'guild' || cmd === 'c' || cmd === 'g') {
           if (args) {
             await handleSendClanChat(args);
           } else {
@@ -2149,7 +3233,7 @@ export default function App() {
             appendSystemChat('Usage: /warp <WORLD_NAME>');
             return;
           }
-          enterWorld(dest);
+          void enterWorld(dest);
           return;
         }
         if (cmd === 'drop' || cmd === 'trash') {
@@ -2255,42 +3339,148 @@ export default function App() {
           return;
         }
 
-        if (cmd === 'ban' || cmd === 'unban' || cmd === 'mute' || cmd === 'unmute' || cmd === 'kill') {
+        // Mod Commands
+        const modCommands = new Set([
+          'ban',
+          'unban',
+          'mute',
+          'unmute',
+          'kill',
+          'banworld',
+          'unbanworld',
+          'bannedworlds',
+          'reports',
+          'pull',
+          'goto',
+          'tp',
+          'givegems',
+          'warn',
+          'announce',
+          'notice',
+          'clearworlddrops',
+          'inspect',
+        ]);
+        if (modCommands.has(cmd)) {
           if (!isMod) {
             appendSystemChat(`Only Studio Mods (Mailbox / Bitdawn) can use /${cmd}.`);
             return;
           }
+          const mappedCmd = cmd === 'tp' ? 'goto' : cmd === 'notice' ? 'announce' : cmd;
           const sp = args.indexOf(' ');
-          const target = (sp === -1 ? args : args.slice(0, sp)).trim();
-          const extra = sp === -1 ? '' : args.slice(sp + 1).trim();
-          if (!target) {
-            appendSystemChat(
-              cmd === 'ban'
-                ? 'Usage: /ban <username> [reason]'
-                : cmd === 'mute'
-                ? 'Usage: /mute <username> [minutes]'
-                : `Usage: /${cmd} <username>`,
-            );
+          const firstArg = (sp === -1 ? args : args.slice(0, sp)).trim();
+          const restArg = sp === -1 ? '' : args.slice(sp + 1).trim();
+
+          if (mappedCmd === 'announce' && !args) {
+            appendSystemChat('Usage: /announce <message>');
             return;
           }
+          if (
+            mappedCmd !== 'bannedworlds' &&
+            mappedCmd !== 'reports' &&
+            mappedCmd !== 'clearworlddrops' &&
+            mappedCmd !== 'announce' &&
+            !firstArg
+          ) {
+            const usageMap: Record<string, string> = {
+              ban: 'Usage: /ban <username> [reason]',
+              unban: 'Usage: /unban <username>',
+              mute: 'Usage: /mute <username> [minutes]',
+              unmute: 'Usage: /unmute <username>',
+              kill: 'Usage: /kill <username>',
+              banworld: 'Usage: /banworld <WORLD_NAME> [reason]',
+              unbanworld: 'Usage: /unbanworld <WORLD_NAME>',
+              pull: 'Usage: /pull <username>',
+              goto: 'Usage: /goto <username>',
+              givegems: 'Usage: /givegems <username> <amount>',
+              warn: 'Usage: /warn <username> <message>',
+              inspect: 'Usage: /inspect <username>',
+            };
+            appendSystemChat(usageMap[mappedCmd] || `Usage: /${cmd} <target>`);
+            return;
+          }
+          if (mappedCmd === 'givegems' && (!Number.isFinite(Number(restArg)) || Number(restArg) < 1)) {
+            appendSystemChat('Usage: /givegems <username> <amount>');
+            return;
+          }
+
           try {
+            if (mappedCmd === 'givegems') await flushProfileSync();
             const res = await fetch(apiUrl('/api/mod/command'), {
               method: 'POST',
               headers: authHeaders,
               body: JSON.stringify({
-                command: cmd,
-                target,
+                command: mappedCmd,
+                target: firstArg,
                 worldName: world.name,
-                reason: cmd === 'ban' ? extra : undefined,
-                minutes: cmd === 'mute' ? Number(extra) || 10 : undefined,
+                reason:
+                  mappedCmd === 'ban' || mappedCmd === 'banworld'
+                    ? restArg
+                    : mappedCmd === 'warn'
+                    ? restArg
+                    : undefined,
+                text: mappedCmd === 'announce' ? args : mappedCmd === 'warn' ? restArg : undefined,
+                minutes: mappedCmd === 'mute' ? Number(restArg) || 10 : undefined,
+                amount: mappedCmd === 'givegems' ? Number(restArg) : undefined,
               }),
             });
             const data = await res.json().catch(() => ({}));
             if (!res.ok) {
               appendSystemChat(data.error || `Mod command /${cmd} failed.`);
-            } else {
-              showToast(data.message || `Executed /${cmd} on ${target}.`, 'good');
+              return;
             }
+            if (data.player) {
+              handleUpdateProfile(() => data.player, true);
+            }
+            if (mappedCmd === 'bannedworlds') {
+              const list: Array<{ worldName: string; reason: string; bannedBy: string }> =
+                Array.isArray(data.worlds) ? data.worlds : [];
+              if (list.length === 0) {
+                appendSystemChat('Banned Worlds (0): No worlds are currently banned.');
+              } else {
+                appendSystemChat(
+                  `Banned Worlds (${list.length}): ${list
+                    .map((bw) => `${bw.worldName} (by ${bw.bannedBy}: ${bw.reason})`)
+                    .join(', ')}`,
+                );
+              }
+              return;
+            }
+            if (mappedCmd === 'reports') {
+              const reps: Array<{ reporter: string; target: string; world: string; reason: string }> =
+                Array.isArray(data.reports) ? data.reports : [];
+              if (reps.length === 0) {
+                appendSystemChat('Player Reports (0): No reports logged.');
+              } else {
+                appendSystemChat(
+                  `Recent Reports (${reps.length}): ${reps
+                    .slice(0, 6)
+                    .map((r) => `${r.target} in ${r.world} (${r.reason}) by ${r.reporter}`)
+                    .join(' | ')}`,
+                );
+              }
+              return;
+            }
+            if (mappedCmd === 'inspect' && data.info) {
+              const inf = data.info;
+              appendSystemChat(
+                `[Inspect ${inf.username}] Online: ${inf.onlineWorld || 'Offline'} · Gems: ${
+                  inf.gems !== null ? Number(inf.gems).toLocaleString() : '?'
+                } · Guild: ${inf.clanTag ? `[${inf.clanTag}] ${inf.clanName}` : 'None'} · Items: ${
+                  inf.uniqueItems
+                } · Ban: ${inf.isBanned ? 'YES' : 'No'} · Mute: ${inf.mutedMins ? `${inf.mutedMins}m` : 'No'}`,
+              );
+              return;
+            }
+            if (mappedCmd === 'goto' && data.targetWorld) {
+              showToast(data.message || `Warping to ${data.targetWorld}...`, 'info');
+              await enterWorld(data.targetWorld);
+              return;
+            }
+            if (mappedCmd === 'banworld' || mappedCmd === 'unbanworld') {
+              void loadWorldList();
+            }
+            showToast(data.message || `Executed /${cmd}.`, 'good');
+            if (data.message) appendSystemChat(`[MOD] ${data.message}`);
           } catch {
             appendSystemChat(`Could not execute /${cmd} right now.`);
           }
@@ -2305,6 +3495,12 @@ export default function App() {
           cry: 'sheds a blocky tear.',
           afk: 'is away from keyboard.',
           love: 'sends good vibes!',
+          sleep: 'yawns sleepily... zZz',
+          wink: 'winks playfully!',
+          shrug: 'shrugs ¯\\_(ツ)_/¯',
+          gg: 'says GG, well played!',
+          flex: 'flexes heroically!',
+          sit: 'takes a quick breather.',
         };
 
         if (cmd === 'me' || emotes[cmd]) {
@@ -2455,20 +3651,31 @@ export default function App() {
       }
     },
     [
+      allClans,
       appendSystemChat,
       authToken,
       chatChannel,
       enterWorld,
       flushProfileSync,
+      handleClaimDailyLogin,
+      handleCreateClan,
       handleDropOrTrash,
+      handleFriendAction,
+      handleJoinClan,
+      handleLeaveClan,
+      handleManageClan,
+      handleRequestTrade,
       handleRespawn,
       handleSendClanChat,
       handleUpdateProfile,
       lastWhisperSender,
       loadClansData,
+      loadWorldList,
       myClan,
       offlineSandbox,
       player.clanId,
+      player.daily,
+      player.discoveredSplices.length,
       player.gems,
       player.inventory,
       player.username,
@@ -2476,6 +3683,7 @@ export default function App() {
       selectedItemId,
       showToast,
       world,
+      worldList,
     ],
   );
 
@@ -2526,7 +3734,9 @@ export default function App() {
         return;
       }
       if (e.key === 'Escape') {
-        if (itemAction) {
+        if (activeTrade) {
+          void handleCancelTrade();
+        } else if (itemAction) {
           setItemAction(null);
         } else if (wrenchTarget) {
           setWrenchTarget(null);
@@ -2541,7 +3751,7 @@ export default function App() {
         }
         return;
       }
-      if (phase === 'PLAYING' && activeModal === 'none' && !wrenchTarget && !itemAction) {
+      if (phase === 'PLAYING' && activeModal === 'none' && !wrenchTarget && !activeTrade && !itemAction) {
         if (e.key === 'Enter' || e.key.toLowerCase() === 't') {
           e.preventDefault();
           setChatOpen(true);
@@ -2561,12 +3771,16 @@ export default function App() {
         } else if (e.key.toLowerCase() === 'g') {
           void loadClansData();
           setActiveModal('clan');
+        } else if (e.key.toLowerCase() === 'q') {
+          setActiveModal('quests');
+        } else if (e.key.toLowerCase() === 'm') {
+          setShowRadar((prev) => !prev);
         }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeModal, chatOpen, hotbarItems, itemAction, loadClansData, phase, wrenchTarget]);
+  }, [activeModal, activeTrade, chatOpen, handleCancelTrade, hotbarItems, itemAction, loadClansData, phase, wrenchTarget]);
 
   if (phase === 'TITLE_MENU' || !world) {
     return (
@@ -2585,6 +3799,7 @@ export default function App() {
     phase !== 'PLAYING' ||
     activeModal !== 'none' ||
     wrenchTarget !== null ||
+    activeTrade !== null ||
     itemAction !== null ||
     (!isOnline && !offlineSandbox);
 
@@ -2592,6 +3807,8 @@ export default function App() {
     selectedItemId !== 'fist' &&
     selectedItemId !== 'wrench' &&
     (player.inventory[selectedItemId] || 0) > 0;
+
+  const hasQuestAlert = hasClaimableDailyRewards(player.daily);
 
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-[#141926] select-none">
@@ -2610,11 +3827,13 @@ export default function App() {
           setWrenchTarget(target);
         }}
         onPickupWorldDrop={handlePickupWorldDrop}
+        onQuestEvent={(kind, amt) => recordQuestEvent(kind, amt)}
         onUpdateProfile={handleUpdateProfile}
         onWorldMutated={handleWorldMutated}
         onToast={showToast}
         onHealthChange={handleHealthChange}
         onRespawnTrigger={respawnCounter}
+        showRadar={showRadar}
       />
 
       {/* Low-Occlusion HUD Overlay (pointer-events-none wrapper, no backdrop-filter) */}
@@ -2710,6 +3929,17 @@ export default function App() {
           <div className="pointer-events-auto flex items-center gap-1.5 flex-wrap justify-end">
             <button
               type="button"
+              onClick={() => setActiveModal('quests')}
+              className={`relative px-3 py-1.5 text-xs sm:text-sm font-bold rounded-[3px] cursor-pointer whitespace-nowrap shrink-0 ${
+                hasQuestAlert
+                  ? 'bg-amber-900/90 hover:bg-amber-800 border-2 border-amber-400/80 text-amber-100'
+                  : 'game-btn'
+              }`}
+            >
+              {hasQuestAlert ? 'Quests · Ready' : 'Quests'}
+            </button>
+            <button
+              type="button"
               onClick={() => {
                 loadWorldList();
                 setActiveModal('worlds');
@@ -2730,7 +3960,7 @@ export default function App() {
                   : 'game-btn'
               }`}
             >
-              {myClan?.tag || player.clanTag ? `Clan [${myClan?.tag || player.clanTag}]` : 'Clan'}
+              {myClan?.tag || player.clanTag ? `Guild [${myClan?.tag || player.clanTag}]` : 'Guilds'}
             </button>
             <button
               type="button"
@@ -2762,23 +3992,73 @@ export default function App() {
             </button>
             <button
               type="button"
+              onClick={() => setShowRadar((prev) => !prev)}
+              title="Toggle World Radar [M]"
+              className={`hidden md:inline-block px-2.5 py-1.5 text-xs sm:text-sm font-bold rounded-[3px] cursor-pointer whitespace-nowrap shrink-0 ${
+                showRadar
+                  ? 'bg-[#2d3e52] border-2 border-[#f3e6b3] text-[#f3e6b3]'
+                  : 'game-btn'
+              }`}
+            >
+              Radar
+            </button>
+            <button
+              type="button"
               onClick={handleToggleSound}
-              className="game-btn px-2.5 py-1.5 text-xs sm:text-sm font-bold rounded-[3px] cursor-pointer whitespace-nowrap"
+              className="game-btn px-2.5 py-1.5 text-xs sm:text-sm font-bold rounded-[3px] cursor-pointer whitespace-nowrap shrink-0"
             >
               {soundEnabled ? '🔊' : '🔇'}
             </button>
             <button
               type="button"
               onClick={() => setPhase('PAUSED')}
-              className="game-btn px-3 py-1.5 text-xs sm:text-sm font-bold rounded-[3px] cursor-pointer whitespace-nowrap"
+              className="game-btn px-3 py-1.5 text-xs sm:text-sm font-bold rounded-[3px] cursor-pointer whitespace-nowrap shrink-0"
             >
               Pause
             </button>
           </div>
         </div>
 
-        {/* Center-Top Super Broadcast & Event Toast */}
+        {/* Center-Top Super Broadcast, Trade/Friend Invites & Event Toast */}
         <div className="self-center flex flex-col items-center gap-1.5 mt-1">
+          {incomingTradeInvite && incomingTradeInvite.expiresAt > Date.now() && (
+            <div className="pointer-events-auto flex items-center gap-2.5 px-3.5 py-2 rounded-[3px] border-2 border-emerald-400/80 bg-[#14231d]/95 text-emerald-100 text-xs sm:text-sm font-semibold shadow-lg">
+              <span>{incomingTradeInvite.from} wants to Trade!</span>
+              <button
+                type="button"
+                onClick={() => void handleRespondTrade(incomingTradeInvite.tradeId, true)}
+                className="px-2.5 py-1 rounded-[2px] bg-emerald-600 hover:bg-emerald-500 border border-emerald-900 text-xs font-bold text-white cursor-pointer"
+              >
+                Accept
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleRespondTrade(incomingTradeInvite.tradeId, false)}
+                className="px-2.5 py-1 rounded-[2px] bg-rose-900 hover:bg-rose-800 border border-rose-950 text-xs font-bold text-rose-100 cursor-pointer"
+              >
+                Decline
+              </button>
+            </div>
+          )}
+          {incomingFriendInvite && incomingFriendInvite.expiresAt > Date.now() && (
+            <div className="pointer-events-auto flex items-center gap-2.5 px-3.5 py-2 rounded-[3px] border-2 border-sky-400/80 bg-[#141f2e]/95 text-sky-100 text-xs sm:text-sm font-semibold shadow-lg">
+              <span>Friend Request from {incomingFriendInvite.from}!</span>
+              <button
+                type="button"
+                onClick={() => void handleRespondFriend(incomingFriendInvite.from, true)}
+                className="px-2.5 py-1 rounded-[2px] bg-sky-600 hover:bg-sky-500 border border-sky-900 text-xs font-bold text-white cursor-pointer"
+              >
+                Accept
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleRespondFriend(incomingFriendInvite.from, false)}
+                className="px-2.5 py-1 rounded-[2px] bg-slate-800 hover:bg-slate-700 border border-slate-900 text-xs font-bold text-slate-200 cursor-pointer"
+              >
+                Ignore
+              </button>
+            </div>
+          )}
           {superBanner && (
             <div className="px-4 py-1.5 rounded-[3px] border border-amber-400/80 bg-[#2b1f05]/95 text-amber-200 text-xs sm:text-sm font-bold shadow-lg">
               Super Broadcast · {superBanner.sender}{superBanner.world ? ` @ ${superBanner.world}` : ''}: {superBanner.text}
@@ -2854,7 +4134,7 @@ export default function App() {
             )}
           </div>
           <div className="text-xs font-sans text-slate-200/90 pixel-shadow text-center">
-            Selected: <span className="font-semibold text-[#f3e6b3]">{ITEMS[selectedItemId]?.name}</span> · Left-Click Act · Right-Click / F Punch · Enter Chat · I Bag
+            Selected: <span className="font-semibold text-[#f3e6b3]">{ITEMS[selectedItemId]?.name}</span> · Left-Click Act · F Punch · M Radar · Enter Chat · I Bag
           </div>
         </div>
       </div>
@@ -2926,6 +4206,17 @@ export default function App() {
         />
       )}
 
+      {activeModal === 'quests' && (
+        <QuestsModal
+          player={player}
+          isAuthenticated={Boolean(authToken && !authToken.startsWith('local_'))}
+          onClaimDailyLogin={handleClaimDailyLogin}
+          onClaimQuest={handleClaimQuest}
+          onClaimAllBonus={handleClaimAllBonus}
+          onClose={() => setActiveModal('none')}
+        />
+      )}
+
       {wrenchTarget && (
         <WrenchModal
           key={`${wrenchTarget.kind}_${'tx' in wrenchTarget ? `${wrenchTarget.tx}_${wrenchTarget.ty}` : wrenchTarget.username}`}
@@ -2935,6 +4226,10 @@ export default function App() {
           allClans={allClans}
           onUpdateWorldSettings={handleUpdateWorldSettings}
           onWhisperPlayer={(uname) => setChatPrefill(`/msg ${uname} `)}
+          onTradePlayer={(uname) => void handleRequestTrade(uname)}
+          onFriendAction={handleFriendAction}
+          onWarpMainWorld={handleWarpMainWorld}
+          onReportPlayer={handleReportPlayer}
           onQuickCommand={handleChatInput}
           onConfigureVending={handleConfigureVending}
           onBuyVending={handleBuyVending}
@@ -2944,6 +4239,16 @@ export default function App() {
             setActiveModal('skin');
           }}
           onClose={() => setWrenchTarget(null)}
+        />
+      )}
+
+      {activeTrade && (
+        <TradeModal
+          trade={activeTrade}
+          player={player}
+          onUpdateOffer={handleUpdateTrade}
+          onConfirmTrade={handleConfirmTrade}
+          onCancelTrade={handleCancelTrade}
         />
       )}
 

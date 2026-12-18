@@ -1,11 +1,20 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ITEMS, SHOP_PRODUCTS, SPLICING_RECIPES, ShopCategory } from '../game/items';
 import {
+  ALL_QUESTS_BONUS_REWARD,
+  DAILY_LOGIN_REWARDS,
+  generateDailyQuestsForDate,
+  getNextLoginDayNumber,
+  getUtcDateKey,
+  normalizePlayerDailyState,
+} from '../game/quests';
+import {
   ChatMessage,
   ClanData,
   ClanSummary,
   isCreatorMod,
   PlayerProfile,
+  TradeSessionState,
   VendingCurrency,
   WorldData,
   WorldSummary,
@@ -29,6 +38,18 @@ export const WorldModal: React.FC<WorldModalProps> = ({
   onClose,
 }) => {
   const [customName, setCustomName] = useState('');
+  const [worldFilter, setWorldFilter] = useState<'all' | 'online' | 'banned'>('all');
+
+  const queryClean = customName.trim().toUpperCase().replace(/[^A-Z0-9_]/g, '');
+  const hasBannedWorlds = worlds.some((w) => w.banned);
+  const filteredWorlds = worlds.filter((w) => {
+    if (worldFilter === 'online' && (w.onlineCount || 0) <= 0) return false;
+    if (worldFilter === 'banned' && !w.banned) return false;
+    if (queryClean && !w.name.includes(queryClean) && !(w.owner || '').toUpperCase().includes(queryClean)) {
+      return false;
+    }
+    return true;
+  });
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -54,7 +75,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
         <form onSubmit={handleSubmit} className="flex gap-2">
           <input
             type="text"
-            placeholder="Enter world name (e.g. MYWORLD)"
+            placeholder="Filter or type any world name (e.g. TRADE, MYWORLD)"
             value={customName}
             onChange={(e) => setCustomName(e.target.value)}
             maxLength={18}
@@ -69,33 +90,93 @@ export const WorldModal: React.FC<WorldModalProps> = ({
         </form>
 
         <div className="space-y-2">
-          <p className="text-xs text-slate-300 font-sans">Active Worlds</p>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-64 overflow-y-auto pr-1">
-            {worlds.map((w) => {
-              const active = w.name === currentWorld;
-              return (
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <p className="text-xs text-slate-300 font-sans tabular-nums">
+              Worlds ({filteredWorlds.length})
+            </p>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setWorldFilter('all')}
+                className={`px-2.5 py-1 text-xs font-bold rounded-[3px] cursor-pointer whitespace-nowrap ${
+                  worldFilter === 'all'
+                    ? 'bg-[#2d3e52] border border-[#f3e6b3] text-[#f3e6b3]'
+                    : 'game-btn'
+                }`}
+              >
+                All
+              </button>
+              <button
+                type="button"
+                onClick={() => setWorldFilter('online')}
+                className={`px-2.5 py-1 text-xs font-bold rounded-[3px] cursor-pointer whitespace-nowrap ${
+                  worldFilter === 'online'
+                    ? 'bg-[#2d3e52] border border-[#f3e6b3] text-[#f3e6b3]'
+                    : 'game-btn'
+                }`}
+              >
+                Active Players
+              </button>
+              {hasBannedWorlds && (
                 <button
-                  key={w.name}
                   type="button"
-                  onClick={() => onSelectWorld(w.name)}
-                  className={`flex items-center justify-between p-3 rounded-[3px] border text-left cursor-pointer transition-colors ${
-                    active
-                      ? 'bg-[#2d3e52] border-[#6b7285]'
-                      : 'bg-[#14151a] border-[#282a34] hover:border-[#4f6b8c]'
+                  onClick={() => setWorldFilter('banned')}
+                  className={`px-2.5 py-1 text-xs font-bold rounded-[3px] cursor-pointer whitespace-nowrap ${
+                    worldFilter === 'banned'
+                      ? 'bg-rose-900/90 border border-rose-400 text-rose-100'
+                      : 'game-btn'
                   }`}
                 >
-                  <div>
-                    <div className="text-base font-bold text-white">{w.name}</div>
-                    <div className="text-xs text-slate-300 font-sans tabular-nums">
-                      {w.theme} · {w.owner ? `Locked by ${w.owner}` : 'Open to claim'} · {w.onlineCount || 0} online
-                    </div>
-                  </div>
-                  <span className="text-xs font-semibold text-[#f3e6b3] whitespace-nowrap">
-                    {active ? 'Here' : 'Visit'}
-                  </span>
+                  Banned
                 </button>
-              );
-            })}
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-64 overflow-y-auto pr-1">
+            {filteredWorlds.length === 0 ? (
+              <div className="col-span-full p-4 bg-[#14151a] border border-[#282a34] rounded-[3px] text-center text-xs text-slate-300 font-sans">
+                {queryClean
+                  ? `No listed worlds match "${queryClean}" — click Enter World to create or visit "${queryClean}"!`
+                  : 'No worlds match this filter.'}
+              </div>
+            ) : (
+              filteredWorlds.map((w) => {
+                const active = w.name === currentWorld;
+                return (
+                  <button
+                    key={w.name}
+                    type="button"
+                    onClick={() => onSelectWorld(w.name)}
+                    className={`flex items-center justify-between p-3 rounded-[3px] border text-left cursor-pointer transition-colors ${
+                      active
+                        ? 'bg-[#2d3e52] border-[#6b7285]'
+                        : 'bg-[#14151a] border-[#282a34] hover:border-[#4f6b8c]'
+                    }`}
+                  >
+                    <div>
+                      <div className="text-base font-bold text-white flex items-center gap-1.5">
+                        <span>{w.name}</span>
+                        {w.banned && (
+                          <span
+                            title="Banned world — only Studio Mods can enter"
+                            className="px-1.5 py-0.5 text-[10px] font-mono font-bold rounded-[2px] bg-rose-950 border border-rose-500/70 text-rose-200"
+                          >
+                            BANNED · MODS ONLY
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-xs text-slate-300 font-sans tabular-nums">
+                        {w.theme} · {w.owner ? `Locked by ${w.owner}` : 'Open to claim'} · {w.onlineCount || 0} online
+                      </div>
+                    </div>
+                    <span className="text-xs font-semibold text-[#f3e6b3] whitespace-nowrap">
+                      {active ? 'Here' : w.banned ? 'Mod Visit' : 'Visit'}
+                    </span>
+                  </button>
+                );
+              })
+            )}
           </div>
         </div>
       </div>
@@ -125,8 +206,15 @@ export const ShopModal: React.FC<ShopModalProps> = ({
   onClose,
 }) => {
   const [category, setCategory] = useState<ShopCategory>('all');
-  const visibleProducts =
-    category === 'all' ? SHOP_PRODUCTS : SHOP_PRODUCTS.filter((p) => p.category === category);
+  const [shopSearch, setShopSearch] = useState('');
+  const q = shopSearch.trim().toLowerCase();
+  const visibleProducts = SHOP_PRODUCTS.filter((p) => {
+    if (category !== 'all' && p.category !== category) return false;
+    if (q && !p.name.toLowerCase().includes(q) && !p.description.toLowerCase().includes(q)) {
+      return false;
+    }
+    return true;
+  });
 
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/65 p-4">
@@ -147,24 +235,33 @@ export const ShopModal: React.FC<ShopModalProps> = ({
           </button>
         </div>
 
-        <div className="flex flex-wrap gap-1.5">
-          {SHOP_TABS.map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setCategory(t.id)}
-              className={`px-3 py-1.5 text-xs font-bold rounded-[3px] cursor-pointer whitespace-nowrap ${
-                category === t.id
-                  ? 'bg-[#2d3e52] border-2 border-[#f3e6b3] text-[#f3e6b3]'
-                  : 'game-btn'
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="flex flex-wrap gap-1.5">
+            {SHOP_TABS.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setCategory(t.id)}
+                className={`px-3 py-1.5 text-xs font-bold rounded-[3px] cursor-pointer whitespace-nowrap ${
+                  category === t.id
+                    ? 'bg-[#2d3e52] border-2 border-[#f3e6b3] text-[#f3e6b3]'
+                    : 'game-btn'
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+          <input
+            type="text"
+            value={shopSearch}
+            onChange={(e) => setShopSearch(e.target.value)}
+            placeholder="Search shop..."
+            className="game-input h-8 px-2.5 text-xs rounded-[3px] sm:w-44"
+          />
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[58vh] overflow-y-auto pr-1">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[56vh] overflow-y-auto pr-1">
           {visibleProducts.map((prod) => {
             const ownedWearable =
               prod.wearableId && (player.inventory[prod.wearableId] || 0) > 0;
@@ -173,7 +270,9 @@ export const ShopModal: React.FC<ShopModalProps> = ({
               prod.wearableId &&
               player.wearables[prod.wearableSlot] === prod.wearableId;
             const canAfford = player.gems >= prod.price;
-            const previewItem = ITEMS[prod.wearableId || Object.keys(prod.rewardItems)[0]];
+            const previewId = prod.wearableId || Object.keys(prod.rewardItems)[0];
+            const previewItem = ITEMS[previewId];
+            const ownedQty = !prod.wearableId ? player.inventory[previewId] || 0 : 0;
 
             return (
               <div
@@ -193,8 +292,15 @@ export const ShopModal: React.FC<ShopModalProps> = ({
                       {previewItem && <ItemIcon itemId={previewItem.id} size={34} />}
                     </div>
                   )}
-                  <div>
-                    <div className="text-base font-bold text-white">{prod.name}</div>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-base font-bold text-white flex items-baseline justify-between gap-2">
+                      <span className="truncate">{prod.name}</span>
+                      {ownedQty > 0 && (
+                        <span className="text-[11px] font-mono text-slate-400 tabular-nums shrink-0">
+                          Owned: {ownedQty}
+                        </span>
+                      )}
+                    </div>
                     <p className="text-xs text-slate-300 font-sans leading-snug">
                       {prod.description}
                     </p>
@@ -220,7 +326,7 @@ export const ShopModal: React.FC<ShopModalProps> = ({
                     onClick={() => onBuyProduct(prod.id)}
                     className="game-btn w-full h-9 rounded-[3px] text-sm font-bold tabular-nums cursor-pointer whitespace-nowrap"
                   >
-                    {canAfford ? `Buy · ${prod.price} Gems` : `Need ${prod.price} Gems`}
+                    {canAfford ? `Buy · ${prod.price.toLocaleString()} Gems` : `Need ${prod.price.toLocaleString()} Gems`}
                   </button>
                 )}
               </div>
@@ -238,14 +344,30 @@ interface SpliceModalProps {
 }
 
 export const SpliceModal: React.FC<SpliceModalProps> = ({ discovered, onClose }) => {
+  const [filterMode, setFilterMode] = useState<'all' | 'discovered' | 'undiscovered'>('all');
+  const [search, setSearch] = useState('');
+  const discoveredCount = SPLICING_RECIPES.filter((r) => discovered.includes(r.id)).length;
+  const q = search.trim().toLowerCase();
+
+  const visibleRecipes = SPLICING_RECIPES.filter((r) => {
+    const done = discovered.includes(r.id);
+    if (filterMode === 'discovered' && !done) return false;
+    if (filterMode === 'undiscovered' && done) return false;
+    if (q) {
+      const text = `${ITEMS[r.seedA]?.name || ''} ${ITEMS[r.seedB]?.name || ''} ${ITEMS[r.resultSeed]?.name || ''}`.toLowerCase();
+      if (!text.includes(q)) return false;
+    }
+    return true;
+  });
+
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/65 p-4">
-      <div className="game-panel w-full max-w-xl p-5 space-y-4">
-        <div className="flex items-center justify-between">
+      <div className="game-panel w-full max-w-xl p-5 space-y-3.5">
+        <div className="flex items-center justify-between gap-2">
           <div>
             <h2 className="text-2xl font-bold text-white">Seed Splicing Guide</h2>
-            <p className="text-xs text-slate-300 font-sans">
-              Plant a seed on open ground, then plant a second compatible seed directly on top of it to splice!
+            <p className="text-xs text-slate-300 font-sans tabular-nums">
+              Discovered {discoveredCount} / {SPLICING_RECIPES.length} recipes · Plant seed A, then plant seed B right on top!
             </p>
           </div>
           <button
@@ -257,8 +379,34 @@ export const SpliceModal: React.FC<SpliceModalProps> = ({ discovered, onClose })
           </button>
         </div>
 
-        <div className="space-y-2 max-h-[60vh] overflow-y-auto pr-1">
-          {SPLICING_RECIPES.map((r) => {
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            {(['all', 'discovered', 'undiscovered'] as const).map((m) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => setFilterMode(m)}
+                className={`px-2.5 py-1 text-xs font-bold rounded-[3px] cursor-pointer whitespace-nowrap capitalize ${
+                  filterMode === m
+                    ? 'bg-[#2d3e52] border border-[#f3e6b3] text-[#f3e6b3]'
+                    : 'game-btn'
+                }`}
+              >
+                {m === 'undiscovered' ? 'New' : m}
+              </button>
+            ))}
+          </div>
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search seed or result..."
+            className="game-input h-8 px-2.5 text-xs rounded-[3px] sm:w-44"
+          />
+        </div>
+
+        <div className="space-y-2 max-h-[56vh] overflow-y-auto pr-1">
+          {visibleRecipes.map((r) => {
             const a = ITEMS[r.seedA];
             const b = ITEMS[r.seedB];
             const res = ITEMS[r.resultSeed];
@@ -414,6 +562,10 @@ interface WrenchModalProps {
   allClans?: ClanSummary[];
   onUpdateWorldSettings: (updater: (prev: WorldData) => WorldData) => void;
   onWhisperPlayer: (username: string) => void;
+  onTradePlayer: (username: string) => void;
+  onFriendAction: (username: string, currentState: 'none' | 'incoming' | 'friends') => Promise<void> | void;
+  onWarpMainWorld: (username: string) => Promise<void> | void;
+  onReportPlayer: (username: string, reason: string, note: string) => Promise<boolean>;
   onQuickCommand: (cmdText: string) => void;
   onConfigureVending: (
     tx: number,
@@ -439,6 +591,10 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
   allClans = [],
   onUpdateWorldSettings,
   onWhisperPlayer,
+  onTradePlayer,
+  onFriendAction,
+  onWarpMainWorld,
+  onReportPlayer,
   onQuickCommand,
   onConfigureVending,
   onBuyVending,
@@ -456,6 +612,11 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
   const [selectedClanGrantId, setSelectedClanGrantId] = useState('');
   const [showVendingTab, setShowVendingTab] = useState(target.kind === 'vending');
   const [buyQty, setBuyQty] = useState(1);
+  const [reportOpen, setReportOpen] = useState(false);
+  const [reportReason, setReportReason] = useState('Scam / Trade Fraud');
+  const [reportNote, setReportNote] = useState('');
+  const [reportBusy, setReportBusy] = useState(false);
+  const [friendBusy, setFriendBusy] = useState(false);
 
   const sellableItems = Object.entries(player.inventory).filter(
     ([id, qty]) => id !== 'fist' && id !== 'wrench' && qty > 0 && ITEMS[id],
@@ -555,74 +716,214 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
             </button>
           )}
 
-          {!target.isSelf && (
-            <div className="space-y-2">
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onWhisperPlayer(target.username);
-                }}
-                className="w-full h-10 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 border-2 border-emerald-900 font-bold text-white cursor-pointer"
-              >
-                Whisper {target.username}
-              </button>
-              {!isFounder && (
-                <div className="flex flex-wrap gap-1.5">
-                  {(isViewerMod ||
-                    (world.owner &&
-                      (world.owner.toLowerCase() === currentUsername.toLowerCase() ||
-                        (world.worldAccess || []).some((n) => n.toLowerCase() === currentUsername.toLowerCase()) ||
-                        (player.clanId && (world.worldClanAccess || []).includes(player.clanId))))) && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onClose();
-                        onQuickCommand(`/kick ${target.username}`);
-                      }}
-                      className="game-btn flex-1 h-9 px-3 rounded-[3px] text-xs font-bold cursor-pointer"
-                    >
-                      Kick
-                    </button>
-                  )}
-                  {isViewerMod && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onClose();
-                          onQuickCommand(`/kill ${target.username}`);
-                        }}
-                        className="game-btn flex-1 h-9 px-3 rounded-[3px] text-xs font-bold cursor-pointer"
-                      >
-                        Zap (/kill)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onClose();
-                          onQuickCommand(`/mute ${target.username} 10`);
-                        }}
-                        className="game-btn flex-1 h-9 px-3 rounded-[3px] text-xs font-bold cursor-pointer"
-                      >
-                        Mute 10m
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onClose();
-                          onQuickCommand(`/ban ${target.username}`);
-                        }}
-                        className="px-3 h-9 rounded-[3px] bg-rose-900/90 hover:bg-rose-800 border border-rose-950 text-xs font-bold text-rose-100 cursor-pointer"
-                      >
-                        Ban
-                      </button>
-                    </>
-                  )}
+          {!target.isSelf && (() => {
+            const targetLow = target.username.toLowerCase();
+            const isFriend = (player.friends || []).some((f) => f.toLowerCase() === targetLow);
+            const hasIncomingReq = (player.friendRequests || []).some((r) => r.toLowerCase() === targetLow);
+            const friendStatus: 'none' | 'incoming' | 'friends' = isFriend
+              ? 'friends'
+              : hasIncomingReq
+              ? 'incoming'
+              : 'none';
+            const reportReasons = [
+              'Scam / Trade Fraud',
+              'Griefing / Trolling',
+              'Inappropriate Chat',
+              'Hacking / Exploiting',
+            ];
+
+            return (
+              <div className="space-y-2.5">
+                {/* Primary 4 Player Buttons: 1- Trade, 2- Add Friend, 3- Warp Main World, 4- Report */}
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onTradePlayer(target.username);
+                    }}
+                    className="h-10 px-3 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 border-2 border-emerald-900 font-bold text-sm text-white cursor-pointer whitespace-nowrap"
+                  >
+                    1 · Trade
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={friendBusy}
+                    onClick={async () => {
+                      setFriendBusy(true);
+                      try {
+                        await onFriendAction(target.username, friendStatus);
+                      } finally {
+                        setFriendBusy(false);
+                      }
+                    }}
+                    className={`h-10 px-3 rounded-[3px] border-2 font-bold text-sm cursor-pointer whitespace-nowrap disabled:opacity-60 ${
+                      friendStatus === 'friends'
+                        ? 'bg-cyan-900/90 hover:bg-cyan-800 border-cyan-600 text-cyan-100'
+                        : friendStatus === 'incoming'
+                        ? 'bg-amber-600 hover:bg-amber-500 border-amber-900 text-white'
+                        : 'bg-sky-700 hover:bg-sky-600 border-sky-950 text-white'
+                    }`}
+                  >
+                    {friendBusy
+                      ? 'Saving...'
+                      : friendStatus === 'friends'
+                      ? '2 · Friend ✓'
+                      : friendStatus === 'incoming'
+                      ? '2 · Accept Friend'
+                      : '2 · Add Friend'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      void onWarpMainWorld(target.username);
+                    }}
+                    className="h-10 px-3 rounded-[3px] bg-amber-700 hover:bg-amber-600 border-2 border-amber-950 font-bold text-sm text-[#fff6d6] cursor-pointer whitespace-nowrap"
+                  >
+                    3 · Warp Main World
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setReportOpen((prev) => !prev)}
+                    className={`h-10 px-3 rounded-[3px] border-2 font-bold text-sm cursor-pointer whitespace-nowrap ${
+                      reportOpen
+                        ? 'bg-rose-800 border-rose-500 text-white'
+                        : 'bg-rose-900/90 hover:bg-rose-800 border-rose-950 text-rose-100'
+                    }`}
+                  >
+                    4 · Report
+                  </button>
                 </div>
-              )}
-            </div>
-          )}
+
+                {reportOpen && (
+                  <div className="p-3 bg-[#14151a] border border-rose-500/60 rounded-[3px] space-y-2">
+                    <div className="text-xs font-bold text-rose-200 uppercase tracking-wider">
+                      Report {target.username}
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {reportReasons.map((r) => (
+                        <button
+                          key={r}
+                          type="button"
+                          onClick={() => setReportReason(r)}
+                          className={`px-2 py-1.5 rounded-[2px] text-[11px] font-sans font-semibold border text-left cursor-pointer ${
+                            reportReason === r
+                              ? 'bg-rose-900/80 border-rose-400 text-white'
+                              : 'bg-[#1b2230] border-[#343b4a] text-slate-300 hover:border-slate-500'
+                          }`}
+                        >
+                          {r}
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      type="text"
+                      maxLength={140}
+                      value={reportNote}
+                      onChange={(e) => setReportNote(e.target.value)}
+                      placeholder="Optional details for Studio Mods..."
+                      className="w-full h-8 px-2.5 bg-[#0f131b] border border-[#343b4a] rounded-[2px] text-xs font-sans text-white placeholder:text-slate-500"
+                    />
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        disabled={reportBusy}
+                        onClick={async () => {
+                          setReportBusy(true);
+                          const ok = await onReportPlayer(target.username, reportReason, reportNote);
+                          setReportBusy(false);
+                          if (ok) {
+                            setReportOpen(false);
+                            onClose();
+                          }
+                        }}
+                        className="flex-1 h-8 rounded-[2px] bg-rose-700 hover:bg-rose-600 border border-rose-950 text-xs font-bold text-white cursor-pointer disabled:opacity-50"
+                      >
+                        {reportBusy ? 'Submitting...' : 'Submit Report'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setReportOpen(false)}
+                        className="game-btn px-3 h-8 rounded-[2px] text-xs font-bold cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onWhisperPlayer(target.username);
+                  }}
+                  className="game-btn w-full h-9 rounded-[3px] text-xs font-bold cursor-pointer"
+                >
+                  Whisper {target.username}
+                </button>
+
+                {!isFounder && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {(isViewerMod ||
+                      (world.owner &&
+                        (world.owner.toLowerCase() === currentUsername.toLowerCase() ||
+                          (world.worldAccess || []).some((n) => n.toLowerCase() === currentUsername.toLowerCase()) ||
+                          (player.clanId && (world.worldClanAccess || []).includes(player.clanId))))) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onQuickCommand(`/kick ${target.username}`);
+                        }}
+                        className="game-btn flex-1 h-8 px-3 rounded-[3px] text-xs font-bold cursor-pointer"
+                      >
+                        Kick
+                      </button>
+                    )}
+                    {isViewerMod && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onClose();
+                            onQuickCommand(`/kill ${target.username}`);
+                          }}
+                          className="game-btn flex-1 h-8 px-3 rounded-[3px] text-xs font-bold cursor-pointer"
+                        >
+                          Zap (/kill)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onClose();
+                            onQuickCommand(`/mute ${target.username} 10`);
+                          }}
+                          className="game-btn flex-1 h-8 px-3 rounded-[3px] text-xs font-bold cursor-pointer"
+                        >
+                          Mute 10m
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onClose();
+                            onQuickCommand(`/ban ${target.username}`);
+                          }}
+                          className="px-3 h-8 rounded-[3px] bg-rose-900/90 hover:bg-rose-800 border border-rose-950 text-xs font-bold text-rose-100 cursor-pointer"
+                        >
+                          Ban
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </div>
       </div>
     );
@@ -1103,7 +1404,7 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
               <div className="space-y-2 pt-2 border-t border-[#282a34]">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <p className="text-xs font-sans text-cyan-200 font-semibold">
-                    Trusted Clans ({clanAccessList.length})
+                    Trusted Guilds ({clanAccessList.length})
                   </p>
                   {player.clanId && (
                     <button
@@ -1120,8 +1421,8 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
                       }`}
                     >
                       {clanAccessList.includes(player.clanId)
-                        ? `Remove My Clan [${player.clanTag}]`
-                        : `Share with My Clan [${player.clanTag}]`}
+                        ? `Remove My Guild [${player.clanTag}]`
+                        : `Share with My Guild [${player.clanTag}]`}
                     </button>
                   )}
                 </div>
@@ -1133,7 +1434,7 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
                       onChange={(e) => setSelectedClanGrantId(e.target.value)}
                       className="game-input flex-1 h-9 px-2.5 text-xs font-semibold rounded-[3px]"
                     >
-                      <option value="">Select another clan to grant access...</option>
+                      <option value="">Select another guild to grant access...</option>
                       {availableClansToGrant.map((c) => (
                         <option key={c.id} value={c.id}>
                           [{c.tag}] {c.name} ({c.memberCount} members)
@@ -1146,7 +1447,7 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
                       onClick={() => handleGrantClanAccess(selectedClanGrantId)}
                       className="px-3 h-9 rounded-[3px] bg-cyan-700 hover:bg-cyan-600 border border-cyan-950 font-bold text-white text-xs cursor-pointer disabled:opacity-50 whitespace-nowrap"
                     >
-                      Grant Clan
+                      Grant Guild
                     </button>
                   </div>
                 )}
@@ -1160,7 +1461,7 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
                           key={cid}
                           type="button"
                           onClick={() => handleRemoveClanAccess(cid)}
-                          title="Click to revoke clan lock access"
+                          title="Click to revoke guild lock access"
                           className="px-2.5 py-1 text-xs font-semibold rounded-[3px] bg-cyan-950/90 hover:bg-rose-950 border border-cyan-600/70 text-cyan-200 cursor-pointer"
                         >
                           {info ? `[${info.tag}] ${info.name}` : cid} ×
@@ -1170,7 +1471,7 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
                   </div>
                 ) : (
                   <p className="text-xs text-slate-400 font-sans">
-                    No clans have shared access to this lock yet.
+                    No guilds have shared access to this lock yet.
                   </p>
                 )}
               </div>
@@ -1657,7 +1958,7 @@ export const ClanModal: React.FC<ClanModalProps> = ({
               </>
             ) : (
               <>
-                <h2 className="text-2xl font-bold text-white">Clans &amp; Guilds</h2>
+                <h2 className="text-2xl font-bold text-white">Guilds</h2>
                 <p className="text-xs text-slate-300 font-sans">
                   Team up with friends, share World Lock build access, and chat across worlds!
                 </p>
@@ -1686,12 +1987,12 @@ export const ClanModal: React.FC<ClanModalProps> = ({
         {(offlineSandbox || !isAuthenticated) && (
           <div className="p-3 rounded-[3px] bg-amber-950/70 border border-amber-500/60 text-xs font-sans text-amber-100">
             {offlineSandbox
-              ? 'Reconnecting to live multiplayer... Once connected, sign in with an account to create or join clans and use cross-world Clan Chat.'
-              : 'You are playing as a Guest. Sign in or register an online account from the Portal to create or join a clan!'}
+              ? 'Reconnecting to live multiplayer... Once connected, sign in with an account to create or join guilds and use cross-world Guild Chat.'
+              : 'You are playing as a Guest. Sign in or register an online account from the Portal to create or join a guild!'}
           </div>
         )}
 
-        {/* Not in a clan view */}
+        {/* Not in a guild view */}
         {!clan ? (
           <div className="flex flex-col gap-3 min-h-0 flex-1">
             <div className="flex gap-1.5">
@@ -1704,7 +2005,7 @@ export const ClanModal: React.FC<ClanModalProps> = ({
                     : 'game-btn'
                 }`}
               >
-                Browse Clans ({allClans.length})
+                Browse Guilds ({allClans.length})
               </button>
               <button
                 type="button"
@@ -1715,7 +2016,7 @@ export const ClanModal: React.FC<ClanModalProps> = ({
                     : 'game-btn'
                 }`}
               >
-                Create Clan
+                Create Guild (25,000 Gems)
               </button>
             </div>
 
@@ -1725,14 +2026,14 @@ export const ClanModal: React.FC<ClanModalProps> = ({
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search clans by name, tag, or leader..."
+                  placeholder="Search guilds by name, tag, or leader..."
                   className="game-input w-full h-9 px-3 text-sm rounded-[3px]"
                 />
                 {filteredClans.length === 0 ? (
                   <div className="p-6 text-center text-sm text-slate-300 font-sans bg-[#14151a] border border-[#282a34] rounded-[3px]">
                     {q
-                      ? `No clans matching "${searchQuery}".`
-                      : 'No clans founded yet. Switch to Create Clan to found the first guild!'}
+                      ? `No guilds matching "${searchQuery}".`
+                      : 'No guilds founded yet. Switch to Create Guild to found the first guild!'}
                   </div>
                 ) : (
                   <div className="space-y-2 max-h-[48vh] overflow-y-auto pr-1">
@@ -1782,7 +2083,7 @@ export const ClanModal: React.FC<ClanModalProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <div className="sm:col-span-2">
                     <label className="block text-xs text-slate-300 font-sans mb-1">
-                      Clan Name (3–24 chars)
+                      Guild Name (3–24 chars)
                     </label>
                     <input
                       type="text"
@@ -1824,12 +2125,28 @@ export const ClanModal: React.FC<ClanModalProps> = ({
                     className="game-input w-full h-10 px-3 text-sm rounded-[3px]"
                   />
                 </div>
+                <div className="flex items-center justify-between px-3 py-2 rounded-[3px] bg-[#101218] border border-[#282a34] text-xs font-sans">
+                  <span className="text-slate-300">
+                    Creation Fee: <span className="font-mono font-bold text-amber-300">25,000 Gems</span>
+                  </span>
+                  <span
+                    className={`font-mono font-bold tabular-nums ${
+                      (player.gems || 0) >= 25000 ? 'text-emerald-300' : 'text-rose-300'
+                    }`}
+                  >
+                    You have {(player.gems || 0).toLocaleString()} Gems
+                  </span>
+                </div>
                 <button
                   type="submit"
-                  disabled={busy || offlineSandbox || !isAuthenticated}
+                  disabled={busy || offlineSandbox || !isAuthenticated || (player.gems || 0) < 25000}
                   className="w-full h-10 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 border-2 border-emerald-900 font-bold text-white text-sm cursor-pointer disabled:opacity-50"
                 >
-                  {busy ? 'Creating Clan...' : 'Found Clan'}
+                  {busy
+                    ? 'Creating Guild...'
+                    : (player.gems || 0) < 25000
+                    ? 'Need 25,000 Gems to Create Guild'
+                    : 'Create Guild (25,000 Gems)'}
                 </button>
               </form>
             )}
@@ -1891,7 +2208,7 @@ export const ClanModal: React.FC<ClanModalProps> = ({
                       onClick={() => runBusy(() => onLeaveClan())}
                       className="px-2.5 py-1 text-[11px] font-bold rounded-[3px] bg-rose-900/80 hover:bg-rose-800 border border-rose-950 text-rose-100 cursor-pointer"
                     >
-                      Leave Clan
+                      Leave Guild
                     </button>
                   </div>
                 </>
@@ -1920,7 +2237,7 @@ export const ClanModal: React.FC<ClanModalProps> = ({
                     : 'game-btn'
                 }`}
               >
-                Clan Chat ({clanChatMessages.length})
+                Guild Chat ({clanChatMessages.length})
               </button>
               <button
                 type="button"
@@ -2016,13 +2333,13 @@ export const ClanModal: React.FC<ClanModalProps> = ({
                 >
                   {clanChatMessages.length === 0 ? (
                     <p className="text-slate-400 text-center py-8">
-                      No clan messages yet. Say hello to [{clan.tag}] — messages deliver live across every world!
+                      No guild messages yet. Say hello to [{clan.tag}] — messages deliver live across every world!
                     </p>
                   ) : (
                     clanChatMessages.map((m) => (
                       <div key={m.id} className="text-cyan-200 break-words">
-                        {m.sender === 'Clan' ? (
-                          <span className="text-amber-300 font-semibold">[Clan] {m.text}</span>
+                        {m.sender === 'Clan' || m.sender === 'Guild' ? (
+                          <span className="text-amber-300 font-semibold">[Guild] {m.text}</span>
                         ) : (
                           <>
                             <span className="text-slate-400 font-mono text-[10px]">
@@ -2053,7 +2370,7 @@ export const ClanModal: React.FC<ClanModalProps> = ({
                     maxLength={220}
                     value={chatDraft}
                     onChange={(e) => setChatDraft(e.target.value)}
-                    placeholder={`Message [${clan.tag}] clan... (Tip: /c <msg> in HUD also works)`}
+                    placeholder={`Message [${clan.tag}] guild... (Tip: /g <msg> in HUD also works)`}
                     className="game-input flex-1 h-9 px-3 text-sm rounded-[3px]"
                   />
                   <button
@@ -2103,7 +2420,7 @@ export const ClanModal: React.FC<ClanModalProps> = ({
                   <p className="text-slate-300 pt-2 border-t border-[#282a34]">
                     You also own {myOwnedSmallLocks.length} area lock{myOwnedSmallLocks.length === 1 ? '' : 's'} in{' '}
                     <span className="text-[#f3e6b3] font-semibold">{world.name}</span>. Click any lock with your Wrench to share that specific area with{' '}
-                    <span className="text-cyan-200 font-semibold">[{clan.tag}]</span> or any other clan!
+                    <span className="text-cyan-200 font-semibold">[{clan.tag}]</span> or any other guild!
                   </p>
                 )}
               </div>
@@ -2114,4 +2431,603 @@ export const ClanModal: React.FC<ClanModalProps> = ({
     </div>
   );
 };
+
+interface QuestsModalProps {
+  player: PlayerProfile;
+  isAuthenticated: boolean;
+  onClaimDailyLogin: () => Promise<void>;
+  onClaimQuest: (questId: string) => Promise<void>;
+  onClaimAllBonus: () => Promise<void>;
+  onClose: () => void;
+}
+
+export const QuestsModal: React.FC<QuestsModalProps> = ({
+  player,
+  isAuthenticated,
+  onClaimDailyLogin,
+  onClaimQuest,
+  onClaimAllBonus,
+  onClose,
+}) => {
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const todayKey = getUtcDateKey();
+  const daily = normalizePlayerDailyState(player.daily, todayKey);
+  const todaysQuests = generateDailyQuestsForDate(todayKey);
+  const alreadyClaimedLoginToday = daily.lastLoginClaimDate === todayKey;
+  const targetDayNumber = getNextLoginDayNumber(daily, todayKey);
+  const activeDayReward = DAILY_LOGIN_REWARDS[targetDayNumber - 1] || DAILY_LOGIN_REWARDS[0];
+  const allQuestsClaimed = todaysQuests.every((q) => daily.claimedQuestIds.includes(q.id));
+
+  const runAction = async (key: string, fn: () => Promise<void>) => {
+    if (busyKey) return;
+    setBusyKey(key);
+    try {
+      await fn();
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-4">
+      <div className="game-panel w-full max-w-3xl p-5 space-y-4 max-h-[90vh] flex flex-col">
+        <div className="flex items-start justify-between gap-3 flex-wrap">
+          <div>
+            <h2 className="text-2xl font-bold text-white">Daily Quests &amp; Rewards</h2>
+            <p className="text-xs text-slate-300 font-sans">
+              Check in every day for streak gifts and finish all 4 daily tasks for a World Lock &amp; Gems!
+              <span className="text-slate-400 ml-1.5 font-mono">({todayKey} UTC)</span>
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="px-2.5 py-1 rounded-[3px] bg-[#14151a] border border-[#282a34] text-xs font-mono font-bold text-emerald-300 tabular-nums">
+              {player.gems.toLocaleString()} Gems
+            </span>
+            <button
+              type="button"
+              onClick={onClose}
+              className="game-btn px-3 py-1 text-sm font-bold rounded-[3px] cursor-pointer"
+            >
+              Close
+            </button>
+          </div>
+        </div>
+
+        {!isAuthenticated && (
+          <div className="p-2.5 rounded-[3px] bg-amber-950/70 border border-amber-500/60 text-xs font-sans text-amber-100">
+            Playing as Guest — quest progress &amp; login rewards save on this device. Sign in to sync rewards across devices!
+          </div>
+        )}
+
+        <div className="overflow-y-auto space-y-4 pr-1 flex-1 min-h-0">
+          {/* Section 1: 7-Day Daily Login Bonus */}
+          <div className="p-3.5 rounded-[3px] bg-[#14151a] border border-[#2d384b] space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div>
+                <h3 className="text-base font-bold text-[#f3e6b3]">
+                  Daily Check-In Bonus (Day {targetDayNumber} of 7)
+                </h3>
+                <p className="text-xs text-slate-300 font-sans">
+                  {alreadyClaimedLoginToday
+                    ? `Checked in today! Current streak: Day ${daily.loginStreak}/7.`
+                    : `Today’s gift: +${activeDayReward.rewardGems} Gems & ${activeDayReward.rewardItems
+                        .map((ri) => `${ri.qty}x ${ITEMS[ri.itemId]?.name || ri.itemId}`)
+                        .join(', ')}`}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={alreadyClaimedLoginToday || busyKey !== null}
+                onClick={() => void runAction('login', onClaimDailyLogin)}
+                className={`px-4 h-9 rounded-[3px] text-xs font-bold whitespace-nowrap cursor-pointer border ${
+                  alreadyClaimedLoginToday
+                    ? 'bg-emerald-950/60 border-emerald-800/70 text-emerald-300 cursor-default'
+                    : 'bg-emerald-600 hover:bg-emerald-500 border-emerald-900 text-white'
+                }`}
+              >
+                {busyKey === 'login'
+                  ? 'Claiming...'
+                  : alreadyClaimedLoginToday
+                  ? 'Claimed Today ✓'
+                  : `Claim Day ${targetDayNumber} Bonus`}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-7 gap-2">
+              {DAILY_LOGIN_REWARDS.map((rew) => {
+                const claimedPreviously =
+                  alreadyClaimedLoginToday
+                    ? rew.day <= daily.loginStreak
+                    : rew.day < targetDayNumber;
+                const isTodayTarget = rew.day === targetDayNumber && !alreadyClaimedLoginToday;
+                const isTodayClaimed = rew.day === targetDayNumber && alreadyClaimedLoginToday;
+                const mainItem = rew.rewardItems[0];
+
+                return (
+                  <div
+                    key={rew.day}
+                    className={`p-2 rounded-[3px] border text-center flex flex-col items-center justify-between gap-1 ${
+                      isTodayTarget
+                        ? 'bg-[#28394f] border-[#f3e6b3]'
+                        : isTodayClaimed || claimedPreviously
+                        ? 'bg-emerald-950/35 border-emerald-700/60'
+                        : 'bg-[#1a1d26] border-[#2c3140]'
+                    }`}
+                  >
+                    <span className="text-[11px] font-bold text-[#f3e6b3]">
+                      Day {rew.day}
+                      {rew.day === 7 ? ' ★' : ''}
+                    </span>
+                    <div className="w-8 h-8 rounded-[3px] bg-[#141720] border border-[#343b4a] flex items-center justify-center">
+                      {mainItem ? <ItemIcon itemId={mainItem.itemId} size={24} /> : null}
+                    </div>
+                    <div className="text-[10px] font-mono tabular-nums text-emerald-300 font-bold">
+                      +{rew.rewardGems} Gems
+                    </div>
+                    <div className="text-[10px] font-sans text-slate-300 leading-tight">
+                      {rew.rewardItems
+                        .map((ri) => `${ri.qty}x ${ITEMS[ri.itemId]?.name || ri.itemId}`)
+                        .join(' + ')}
+                    </div>
+                    <span className="text-[10px] font-bold text-slate-400">
+                      {isTodayClaimed || claimedPreviously
+                        ? 'Claimed ✓'
+                        : isTodayTarget
+                        ? 'Ready!'
+                        : 'Upcoming'}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Section 2: Today's 4 Daily Quests */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-white">Today’s Daily Quests</h3>
+              <span className="text-xs font-mono tabular-nums text-slate-300">
+                {daily.claimedQuestIds.length}/4 Claimed
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {todaysQuests.map((q) => {
+                const rawProg =
+                  q.kind === 'visit_worlds'
+                    ? Math.max(daily.progress.visit_worlds || 0, daily.visitedWorlds.length)
+                    : daily.progress[q.kind] || 0;
+                const clamped = Math.min(q.target, rawProg);
+                const pct = Math.min(100, Math.floor((clamped / q.target) * 100));
+                const isDone = clamped >= q.target;
+                const isClaimed = daily.claimedQuestIds.includes(q.id);
+
+                return (
+                  <div
+                    key={q.id}
+                    className={`p-3 rounded-[3px] border flex flex-col justify-between gap-2.5 ${
+                      isClaimed
+                        ? 'bg-emerald-950/30 border-emerald-800/60'
+                        : isDone
+                        ? 'bg-[#253447] border-[#f3e6b3]'
+                        : 'bg-[#14151a] border-[#282a34]'
+                    }`}
+                  >
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-bold text-white">{q.title}</span>
+                        <span className="text-xs font-mono tabular-nums font-bold text-[#f3e6b3]">
+                          {clamped}/{q.target}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-300 font-sans">{q.description}</p>
+                      <div className="w-full h-2 rounded-[2px] bg-[#0e1015] border border-[#2a2f3d] overflow-hidden">
+                        <div
+                          className={`h-full transition-all ${
+                            isDone ? 'bg-emerald-500' : 'bg-sky-500'
+                          }`}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#282a34]/80">
+                      <div className="flex items-center gap-1.5 flex-wrap text-xs font-sans">
+                        <span className="font-mono font-bold text-emerald-300">+{q.rewardGems} Gems</span>
+                        {q.rewardItems.map((ri) => (
+                          <span
+                            key={ri.itemId}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[2px] bg-[#1b2230] border border-[#343b4a] text-[11px] text-slate-100"
+                          >
+                            <ItemIcon itemId={ri.itemId} size={14} />
+                            {ri.qty}x {ITEMS[ri.itemId]?.name || ri.itemId}
+                          </span>
+                        ))}
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={!isDone || isClaimed || busyKey !== null}
+                        onClick={() => void runAction(q.id, () => onClaimQuest(q.id))}
+                        className={`px-3 h-8 rounded-[3px] text-xs font-bold shrink-0 cursor-pointer border ${
+                          isClaimed
+                            ? 'bg-emerald-950/70 border-emerald-800 text-emerald-300 cursor-default'
+                            : isDone
+                            ? 'bg-emerald-600 hover:bg-emerald-500 border-emerald-900 text-white'
+                            : 'game-btn opacity-55 cursor-not-allowed'
+                        }`}
+                      >
+                        {busyKey === q.id
+                          ? '...'
+                          : isClaimed
+                          ? 'Claimed ✓'
+                          : isDone
+                          ? 'Claim'
+                          : `${pct}%`}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Section 3: Daily Master Chest Bonus */}
+          <div
+            className={`p-3.5 rounded-[3px] border flex items-center justify-between gap-3 flex-wrap ${
+              daily.allBonusClaimed
+                ? 'bg-emerald-950/35 border-emerald-800'
+                : allQuestsClaimed
+                ? 'bg-[#2e2612] border-[#f3e6b3]'
+                : 'bg-[#14151a] border-[#282a34]'
+            }`}
+          >
+            <div className="space-y-1">
+              <div className="text-base font-bold text-[#f3e6b3]">
+                {ALL_QUESTS_BONUS_REWARD.title}
+              </div>
+              <p className="text-xs text-slate-300 font-sans">
+                {ALL_QUESTS_BONUS_REWARD.description}
+              </p>
+              <div className="flex items-center gap-2 flex-wrap text-xs">
+                <span className="font-mono font-bold text-emerald-300">
+                  +{ALL_QUESTS_BONUS_REWARD.rewardGems} Gems
+                </span>
+                {ALL_QUESTS_BONUS_REWARD.rewardItems.map((ri) => (
+                  <span
+                    key={ri.itemId}
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[2px] bg-[#1b2230] border border-[#343b4a] text-[11px] text-slate-100"
+                  >
+                    <ItemIcon itemId={ri.itemId} size={14} />
+                    {ri.qty}x {ITEMS[ri.itemId]?.name || ri.itemId}
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              disabled={!allQuestsClaimed || daily.allBonusClaimed || busyKey !== null}
+              onClick={() => void runAction('all_bonus', onClaimAllBonus)}
+              className={`px-4 h-10 rounded-[3px] text-xs font-bold whitespace-nowrap cursor-pointer border ${
+                daily.allBonusClaimed
+                  ? 'bg-emerald-950/70 border-emerald-800 text-emerald-300 cursor-default'
+                  : allQuestsClaimed
+                  ? 'bg-amber-600 hover:bg-amber-500 border-amber-900 text-white'
+                  : 'game-btn opacity-55 cursor-not-allowed'
+              }`}
+            >
+              {busyKey === 'all_bonus'
+                ? 'Opening...'
+                : daily.allBonusClaimed
+                ? 'Chest Opened ✓'
+                : allQuestsClaimed
+                ? 'Open Master Chest!'
+                : `Claim All 4 Quests (${daily.claimedQuestIds.length}/4)`}
+            </button>
+          </div>
+        </div>
+
+        <div className="text-[11px] text-slate-400 font-sans text-center">
+          Shortcuts: <span className="text-slate-200 font-mono">/quests</span> ·{' '}
+          <span className="text-slate-200 font-mono">/daily</span> ·{' '}
+          <span className="text-slate-200 font-mono">/help</span>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+interface TradeModalProps {
+  trade: TradeSessionState;
+  player: PlayerProfile;
+  onUpdateOffer: (items: Record<string, number>, gems: number) => Promise<void> | void;
+  onConfirmTrade: () => Promise<void> | void;
+  onCancelTrade: () => Promise<void> | void;
+}
+
+export const TradeModal: React.FC<TradeModalProps> = ({
+  trade,
+  player,
+  onUpdateOffer,
+  onConfirmTrade,
+  onCancelTrade,
+}) => {
+  const isSideA = trade.a.username.toLowerCase() === player.username.toLowerCase();
+  const myOffer = isSideA ? trade.a : trade.b;
+  const partnerOffer = isSideA ? trade.b : trade.a;
+
+  const [gemsDraft, setGemsDraft] = useState<string>(String(myOffer.gems || 0));
+  const [selectedAddItem, setSelectedAddItem] = useState<string>('');
+  const [addQty, setAddQty] = useState<number>(1);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    setGemsDraft(String(myOffer.gems || 0));
+  }, [myOffer.gems]);
+
+  const tradableInventory = Object.entries(player.inventory)
+    .filter(([id, qty]) => id !== 'fist' && id !== 'wrench' && qty > 0 && ITEMS[id])
+    .sort((a, b) => (ITEMS[a[0]]?.name || a[0]).localeCompare(ITEMS[b[0]]?.name || b[0]));
+
+  useEffect(() => {
+    if (!selectedAddItem && tradableInventory.length > 0) {
+      setSelectedAddItem(tradableInventory[0][0]);
+    }
+  }, [selectedAddItem, tradableInventory]);
+
+  const pushOffer = async (nextItems: Record<string, number>, nextGems: number) => {
+    setBusy(true);
+    try {
+      await onUpdateOffer(nextItems, Math.max(0, Math.min(player.gems, Math.floor(nextGems))));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAddSelected = async () => {
+    if (!selectedAddItem) return;
+    const owned = player.inventory[selectedAddItem] || 0;
+    if (owned <= 0) return;
+    const current = myOffer.items[selectedAddItem] || 0;
+    const nextQty = Math.min(owned, current + Math.max(1, Math.floor(addQty || 1)));
+    const nextItems = { ...myOffer.items, [selectedAddItem]: nextQty };
+    await pushOffer(nextItems, Number(gemsDraft) || 0);
+  };
+
+  const handleRemoveItem = async (itemId: string) => {
+    const nextItems = { ...myOffer.items };
+    delete nextItems[itemId];
+    await pushOffer(nextItems, Number(gemsDraft) || 0);
+  };
+
+  const handleApplyGems = async () => {
+    const val = Math.max(0, Math.min(player.gems, Math.floor(Number(gemsDraft) || 0)));
+    setGemsDraft(String(val));
+    await pushOffer(myOffer.items, val);
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+      <div className="game-panel w-full max-w-3xl p-5 flex flex-col gap-4 max-h-[90vh]">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <h2 className="text-xl sm:text-2xl font-bold text-[#f3e6b3]">
+              Live Trade · {myOffer.username} ⇄ {partnerOffer.username}
+            </h2>
+            <p className="text-xs text-slate-300 font-sans">
+              Modifying items or gems resets both confirmations so every trade stays safe.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void onCancelTrade()}
+            className="px-3 py-1.5 text-xs font-bold rounded-[3px] bg-rose-900/90 hover:bg-rose-800 border border-rose-950 text-rose-100 cursor-pointer shrink-0"
+          >
+            Cancel Trade
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 overflow-y-auto pr-1">
+          {/* Left Side: Your Offer */}
+          <div className="p-3.5 bg-[#14151a] border border-[#343b4a] rounded-[3px] space-y-3">
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-bold text-emerald-300">
+                Your Offer ({myOffer.username})
+              </span>
+              <span
+                className={`text-xs font-mono font-bold ${
+                  myOffer.confirmed ? 'text-emerald-300' : 'text-slate-400'
+                }`}
+              >
+                {myOffer.confirmed ? 'Confirmed ✓' : 'Editing'}
+              </span>
+            </div>
+
+            <div className="space-y-1.5 max-h-44 overflow-y-auto">
+              {Object.entries(myOffer.items).length === 0 ? (
+                <div className="text-xs text-slate-500 font-sans py-3 text-center border border-dashed border-[#2b3242] rounded-[2px]">
+                  No items offered yet. Pick from your inventory below.
+                </div>
+              ) : (
+                Object.entries(myOffer.items).map(([itemId, qty]) => (
+                  <div
+                    key={itemId}
+                    className="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-[#1b2230] border border-[#343b4a] rounded-[2px]"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <ItemIcon itemId={itemId} size={22} />
+                      <span className="text-xs font-semibold text-white truncate">
+                        {ITEMS[itemId]?.name || itemId}
+                      </span>
+                      <span className="text-xs font-mono font-bold text-[#f3e6b3] tabular-nums">
+                        x{qty}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleRemoveItem(itemId)}
+                      className="px-2 py-0.5 text-[11px] font-bold rounded-[2px] bg-rose-950 hover:bg-rose-800 border border-rose-800 text-rose-200 cursor-pointer"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+
+            {/* Add Item Picker */}
+            <div className="pt-2 border-t border-[#282d38] space-y-2">
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={selectedAddItem}
+                  onChange={(e) => setSelectedAddItem(e.target.value)}
+                  className="flex-1 h-8 px-2 bg-[#0f131b] border border-[#343b4a] rounded-[2px] text-xs font-sans text-white min-w-0"
+                >
+                  {tradableInventory.length === 0 ? (
+                    <option value="">No items available</option>
+                  ) : (
+                    tradableInventory.map(([id, qty]) => (
+                      <option key={id} value={id}>
+                        {ITEMS[id]?.name || id} (own {qty})
+                      </option>
+                    ))
+                  )}
+                </select>
+                <input
+                  type="number"
+                  min={1}
+                  max={Math.max(1, player.inventory[selectedAddItem] || 1)}
+                  value={addQty}
+                  onChange={(e) => setAddQty(Math.max(1, Number(e.target.value) || 1))}
+                  className="w-16 h-8 px-2 bg-[#0f131b] border border-[#343b4a] rounded-[2px] text-xs font-mono tabular-nums text-white"
+                />
+                <button
+                  type="button"
+                  disabled={busy || !selectedAddItem || tradableInventory.length === 0}
+                  onClick={() => void handleAddSelected()}
+                  className="game-btn h-8 px-3 rounded-[2px] text-xs font-bold cursor-pointer whitespace-nowrap disabled:opacity-50"
+                >
+                  + Offer
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-sans text-emerald-300 font-semibold shrink-0">
+                  Gems:
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  max={player.gems}
+                  value={gemsDraft}
+                  onChange={(e) => setGemsDraft(e.target.value)}
+                  className="flex-1 h-8 px-2 bg-[#0f131b] border border-[#343b4a] rounded-[2px] text-xs font-mono tabular-nums text-emerald-300"
+                />
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleApplyGems()}
+                  className="game-btn h-8 px-3 rounded-[2px] text-xs font-bold cursor-pointer whitespace-nowrap"
+                >
+                  Set Gems
+                </button>
+              </div>
+              <div className="text-[11px] text-slate-400 font-sans">
+                Your balance:{' '}
+                <span className="font-mono font-bold text-emerald-300 tabular-nums">
+                  {player.gems.toLocaleString()}
+                </span>{' '}
+                Gems
+              </div>
+            </div>
+          </div>
+
+          {/* Right Side: Partner's Offer */}
+          <div className="p-3.5 bg-[#14151a] border border-[#343b4a] rounded-[3px] flex flex-col justify-between gap-3">
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-sm font-bold text-sky-300">
+                  {partnerOffer.username}&apos;s Offer
+                </span>
+                <span
+                  className={`text-xs font-mono font-bold ${
+                    partnerOffer.confirmed ? 'text-emerald-300' : 'text-amber-300'
+                  }`}
+                >
+                  {partnerOffer.confirmed ? 'Confirmed ✓' : 'Waiting...'}
+                </span>
+              </div>
+
+              <div className="space-y-1.5 max-h-52 overflow-y-auto">
+                {Object.entries(partnerOffer.items).length === 0 ? (
+                  <div className="text-xs text-slate-500 font-sans py-3 text-center border border-dashed border-[#2b3242] rounded-[2px]">
+                    {partnerOffer.username} hasn&apos;t added items yet.
+                  </div>
+                ) : (
+                  Object.entries(partnerOffer.items).map(([itemId, qty]) => (
+                    <div
+                      key={itemId}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-[#1b2230] border border-[#343b4a] rounded-[2px]"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <ItemIcon itemId={itemId} size={22} />
+                        <span className="text-xs font-semibold text-white truncate">
+                          {ITEMS[itemId]?.name || itemId}
+                        </span>
+                      </div>
+                      <span className="text-xs font-mono font-bold text-sky-200 tabular-nums">
+                        x{qty}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            <div className="p-2.5 bg-[#1b2230] border border-[#343b4a] rounded-[2px] flex items-center justify-between">
+              <span className="text-xs text-slate-300 font-sans">Offered Gems</span>
+              <span className="text-sm font-mono font-bold text-emerald-300 tabular-nums">
+                {partnerOffer.gems.toLocaleString()}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-3 pt-1 border-t border-[#282d38]">
+          <div className="text-xs text-slate-300 font-sans">
+            {myOffer.confirmed && !partnerOffer.confirmed
+              ? `Waiting for ${partnerOffer.username} to confirm...`
+              : partnerOffer.confirmed && !myOffer.confirmed
+              ? `${partnerOffer.username} confirmed! Click Accept Trade to swap.`
+              : 'Add your items or gems, then both players confirm.'}
+          </div>
+          <button
+            type="button"
+            disabled={busy || myOffer.confirmed}
+            onClick={async () => {
+              setBusy(true);
+              try {
+                await onConfirmTrade();
+              } finally {
+                setBusy(false);
+              }
+            }}
+            className={`px-5 h-10 rounded-[3px] text-sm font-bold border-2 cursor-pointer whitespace-nowrap ${
+              myOffer.confirmed
+                ? 'bg-emerald-950 border-emerald-700 text-emerald-300 cursor-default'
+                : 'bg-emerald-600 hover:bg-emerald-500 border-emerald-900 text-white'
+            }`}
+          >
+            {myOffer.confirmed ? 'Confirmed ✓' : 'Accept Trade'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+
 

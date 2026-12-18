@@ -1,3 +1,5 @@
+import type { PlayerDailyState } from './quests';
+
 export type GamePhase = 'TITLE_MENU' | 'PLAYING' | 'PAUSED' | 'GAME_OVER';
 
 export interface PlantedTree {
@@ -104,6 +106,7 @@ export interface WorldSummary {
   theme: 'winter' | 'meadow' | 'cavern' | 'sky';
   owner: string | null;
   locked: boolean;
+  banned?: boolean;
   onlineCount?: number;
   updatedAt: string;
 }
@@ -160,7 +163,35 @@ export interface PlayerProfile {
     tool: string | null;
   };
   discoveredSplices: string[];
+  daily?: PlayerDailyState;
+  friends?: string[];
+  friendRequests?: string[];
   createdAt: string;
+}
+
+export interface TradeOfferState {
+  username: string;
+  items: Record<string, number>;
+  gems: number;
+  confirmed: boolean;
+}
+
+export interface TradeSessionState {
+  id: string;
+  status: 'pending' | 'open' | 'completed' | 'cancelled';
+  a: TradeOfferState;
+  b: TradeOfferState;
+  updatedAt: number;
+}
+
+export interface PlayerReportRecord {
+  id: string;
+  reporter: string;
+  target: string;
+  world: string;
+  reason: string;
+  note?: string;
+  timestamp: number;
 }
 
 export type ChatMessageKind = 'chat' | 'system' | 'whisper' | 'emote' | 'sb' | 'clan';

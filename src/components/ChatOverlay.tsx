@@ -101,7 +101,7 @@ export const ChatOverlay: React.FC<ChatOverlayProps> = ({
                   : 'bg-[#18181d]/90 border border-[#3d3e47] text-slate-300 hover:text-white'
               }`}
             >
-              {tab === 'all' ? 'All' : tab === 'world' ? 'World' : `Clan [${clanTag}]`}
+              {tab === 'all' ? 'All' : tab === 'world' ? 'World' : `Guild [${clanTag}]`}
             </button>
           ))}
         </div>
@@ -140,9 +140,9 @@ export const ChatOverlay: React.FC<ChatOverlayProps> = ({
               return (
                 <div key={m.id} className="text-cyan-300 pixel-shadow break-words">
                   <span className="font-bold text-cyan-200">
-                    [{m.clanTag ? `Clan · ${m.clanTag}` : 'Clan'}]
+                    [{m.clanTag ? `Guild · ${m.clanTag}` : 'Guild'}]
                   </span>{' '}
-                  {m.sender !== 'Clan' && (
+                  {m.sender !== 'Clan' && m.sender !== 'Guild' && (
                     <>
                       <span className={modSender ? 'font-bold rainbow-name' : 'font-bold text-cyan-100'}>
                         {`<${m.sender}>`}
@@ -210,7 +210,7 @@ export const ChatOverlay: React.FC<ChatOverlayProps> = ({
               <button
                 type="button"
                 onClick={() => onSetChatChannel(chatChannel === 'clan' ? 'world' : 'clan')}
-                title="Switch between World chat and cross-world Clan chat"
+                title="Switch between World chat and cross-world Guild chat"
                 className={`h-9 px-2 text-xs font-bold rounded-[3px] cursor-pointer whitespace-nowrap border ${
                   chatChannel === 'clan'
                     ? 'bg-cyan-700 hover:bg-cyan-600 border-cyan-400 text-white'
@@ -234,9 +234,9 @@ export const ChatOverlay: React.FC<ChatOverlayProps> = ({
               maxLength={220}
               placeholder={
                 clanTag && chatChannel === 'clan'
-                  ? `Message [${clanTag}] clan (or /command)...`
+                  ? `Message [${clanTag}] guild (or /command)...`
                   : clanTag
-                  ? 'Say something, /c <clan msg>, or /help...'
+                  ? 'Say something, /g <guild msg>, or /help...'
                   : 'Say something or type /help...'
               }
               className="game-input flex-1 h-9 px-2.5 text-xs sm:text-sm rounded-[3px]"
@@ -262,7 +262,7 @@ export const ChatOverlay: React.FC<ChatOverlayProps> = ({
             className="px-2.5 py-1 rounded-[3px] bg-[#18181d]/85 hover:bg-[#232631] border border-[#3d3e47] text-[11px] font-sans text-slate-200 cursor-pointer whitespace-nowrap"
           >
             {clanTag
-              ? `Enter to chat (${chatChannel === 'clan' ? `Clan [${clanTag}]` : 'World'}) · /c · /help`
+              ? `Enter to chat (${chatChannel === 'clan' ? `Guild [${clanTag}]` : 'World'}) · /g · /help`
               : 'Press Enter to chat or /help'}
           </button>
         )}

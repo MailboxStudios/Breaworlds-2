@@ -199,6 +199,30 @@ class BreaworldsAudio {
     this.tone(330, 0.15, 'sine', 0.09, 660, 0);
     this.tone(495, 0.2, 'sine', 0.09, 990, 0.07);
   }
+
+  public playBounce(): void {
+    this.tone(240, 0.09, 'sine', 0.1, 620, 0);
+    this.tone(480, 0.12, 'triangle', 0.08, 880, 0.04);
+  }
+
+  public playSplash(): void {
+    this.tone(280, 0.11, 'sine', 0.07, 130, 0);
+    this.tone(420, 0.09, 'triangle', 0.05, 190, 0.03);
+  }
+
+  public playTreasure(): void {
+    this.tone(523.25, 0.1, 'triangle', 0.1, undefined, 0);
+    this.tone(659.25, 0.1, 'triangle', 0.1, undefined, 0.06);
+    this.tone(783.99, 0.12, 'sine', 0.11, undefined, 0.12);
+    this.tone(1046.5, 0.24, 'sine', 0.12, 1318.5, 0.18);
+  }
+
+  public playQuestReward(): void {
+    this.tone(440, 0.1, 'triangle', 0.09, undefined, 0);
+    this.tone(554.37, 0.1, 'triangle', 0.09, undefined, 0.07);
+    this.tone(659.25, 0.12, 'triangle', 0.1, undefined, 0.14);
+    this.tone(880, 0.26, 'sine', 0.12, undefined, 0.21);
+  }
 }
 
 export const gameAudio = new BreaworldsAudio();

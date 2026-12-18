@@ -9,6 +9,16 @@ import crypto from 'crypto';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
+import {
+  ALL_QUESTS_BONUS_REWARD,
+  DAILY_LOGIN_REWARDS,
+  generateDailyQuestsForDate,
+  getNextLoginDayNumber,
+  getUtcDateKey,
+  normalizePlayerDailyState,
+  PlayerDailyState,
+  QuestTaskKind,
+} from './src/game/quests';
 
 const execFileAsync = promisify(execFile);
 
@@ -34,7 +44,35 @@ export interface PlayerProfile {
     tool: string | null;
   };
   discoveredSplices: string[];
+  daily?: PlayerDailyState;
+  friends?: string[];
+  friendRequests?: string[];
   createdAt: string;
+}
+
+interface TradeOfferState {
+  username: string;
+  items: Record<string, number>;
+  gems: number;
+  confirmed: boolean;
+}
+
+interface TradeSessionState {
+  id: string;
+  status: 'pending' | 'open' | 'completed' | 'cancelled';
+  a: TradeOfferState;
+  b: TradeOfferState;
+  updatedAt: number;
+}
+
+interface PlayerReportRecord {
+  id: string;
+  reporter: string;
+  target: string;
+  world: string;
+  reason: string;
+  note?: string;
+  timestamp: number;
 }
 
 function sanitizeSkinColor(raw: unknown): string | undefined {
@@ -173,13 +211,22 @@ interface MutedUserRecord {
   mutedBy: string;
 }
 
+interface BannedWorldRecord {
+  worldName: string;
+  reason: string;
+  bannedBy: string;
+  bannedAt: number;
+}
+
 interface StoreData {
   accounts: Record<string, StoredAccount>;
   sessions: Record<string, string>;
   worlds: Record<string, StoredWorld>;
   clans?: Record<string, StoredClan>;
   bannedUsers?: Record<string, BannedUserRecord>;
+  bannedWorlds?: Record<string, BannedWorldRecord>;
   mutedUsers?: Record<string, MutedUserRecord>;
+  reports?: PlayerReportRecord[];
 }
 
 const WORLD_WIDTH = 60;
@@ -393,7 +440,9 @@ let store: StoreData = {
   worlds: {},
   clans: {},
   bannedUsers: {},
+  bannedWorlds: {},
   mutedUsers: {},
+  reports: [],
 };
 
 async function loadStore(): Promise<void> {
@@ -407,7 +456,9 @@ async function loadStore(): Promise<void> {
       worlds: parsed.worlds || {},
       clans: parsed.clans || {},
       bannedUsers: parsed.bannedUsers || {},
+      bannedWorlds: parsed.bannedWorlds || {},
       mutedUsers: parsed.mutedUsers || {},
+      reports: Array.isArray(parsed.reports) ? parsed.reports : [],
     };
   } catch {
     store = {
@@ -416,7 +467,9 @@ async function loadStore(): Promise<void> {
       worlds: {},
       clans: {},
       bannedUsers: {},
+      bannedWorlds: {},
       mutedUsers: {},
+      reports: [],
     };
   }
 
@@ -556,6 +609,9 @@ function withClanFields(profile: PlayerProfile): PlayerProfile {
     clanId: clan ? clan.id : null,
     clanTag: clan ? clan.tag : null,
     clanName: clan ? clan.name : null,
+    daily: normalizePlayerDailyState(profile.daily),
+    friends: Array.isArray(profile.friends) ? profile.friends : [],
+    friendRequests: Array.isArray(profile.friendRequests) ? profile.friendRequests : [],
   };
 }
 
@@ -865,6 +921,166 @@ async function startServer() {
     res.json({ player: withClanFields(account.profile) });
   });
 
+  // ================= DAILY QUESTS & LOGIN BONUS ROUTES =================
+  const VALID_QUEST_KINDS = new Set<QuestTaskKind>([
+    'break_blocks',
+    'place_blocks',
+    'plant_seeds',
+    'harvest_trees',
+    'splice_seeds',
+    'collect_gems',
+    'visit_worlds',
+  ]);
+
+  app.get('/api/quests', (req, res) => {
+    const todayKey = getUtcDateKey();
+    const quests = generateDailyQuestsForDate(todayKey);
+    const account = getAuthAccount(req);
+    const daily = normalizePlayerDailyState(account?.profile.daily, todayKey);
+    res.json({
+      dateKey: todayKey,
+      quests,
+      loginRewards: DAILY_LOGIN_REWARDS,
+      bonusReward: ALL_QUESTS_BONUS_REWARD,
+      daily,
+      nextLoginDay: getNextLoginDayNumber(daily, todayKey),
+      player: account ? withClanFields(account.profile) : null,
+    });
+  });
+
+  app.post('/api/quests/progress', async (req, res) => {
+    const account = getAuthAccount(req);
+    if (!account) {
+      res.status(401).json({ error: 'Not authenticated' });
+      return;
+    }
+    const todayKey = getUtcDateKey();
+    const daily = normalizePlayerDailyState(account.profile.daily, todayKey);
+    const deltas = req.body?.deltas && typeof req.body.deltas === 'object' ? (req.body.deltas as Record<string, unknown>) : {};
+    for (const [k, rawVal] of Object.entries(deltas)) {
+      if (!VALID_QUEST_KINDS.has(k as QuestTaskKind) || k === 'visit_worlds') continue;
+      const inc = Math.max(0, Math.min(200, Math.floor(Number(rawVal) || 0)));
+      if (inc > 0) {
+        daily.progress[k as QuestTaskKind] = Math.min(9999, (daily.progress[k as QuestTaskKind] || 0) + inc);
+      }
+    }
+    const visitedWorldRaw = typeof req.body?.worldVisited === 'string' ? req.body.worldVisited : '';
+    const visitedClean = visitedWorldRaw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18);
+    if (visitedClean && !daily.visitedWorlds.includes(visitedClean)) {
+      daily.visitedWorlds.push(visitedClean);
+      daily.progress.visit_worlds = daily.visitedWorlds.length;
+    }
+    account.profile.daily = daily;
+    scheduleSaveStore();
+    res.json({ ok: true, daily, dateKey: todayKey });
+  });
+
+  app.post('/api/quests/claim', async (req, res) => {
+    const account = getAuthAccount(req);
+    if (!account) {
+      res.status(401).json({ error: 'Sign in with an online account to claim quest rewards.' });
+      return;
+    }
+    const todayKey = getUtcDateKey();
+    const daily = normalizePlayerDailyState(account.profile.daily, todayKey);
+    const questId = typeof req.body?.questId === 'string' ? req.body.questId.trim() : '';
+    const todaysQuests = generateDailyQuestsForDate(todayKey);
+    const quest = todaysQuests.find((q) => q.id === questId);
+    if (!quest) {
+      res.status(404).json({ error: 'That quest is not active today.' });
+      return;
+    }
+    if (daily.claimedQuestIds.includes(quest.id)) {
+      res.status(409).json({ error: 'Quest reward already claimed today!' });
+      return;
+    }
+    const currentProgress =
+      quest.kind === 'visit_worlds'
+        ? Math.max(daily.progress.visit_worlds || 0, daily.visitedWorlds.length)
+        : daily.progress[quest.kind] || 0;
+    if (currentProgress < quest.target) {
+      res.status(400).json({ error: `Progress needed: ${currentProgress}/${quest.target}.` });
+      return;
+    }
+    daily.claimedQuestIds.push(quest.id);
+    account.profile.daily = daily;
+    account.profile.gems = (account.profile.gems || 0) + quest.rewardGems;
+    for (const ri of quest.rewardItems) {
+      account.profile.inventory[ri.itemId] = (account.profile.inventory[ri.itemId] || 0) + ri.qty;
+    }
+    await saveStore();
+    res.json({
+      ok: true,
+      quest,
+      daily,
+      player: withClanFields(account.profile),
+    });
+  });
+
+  app.post('/api/quests/claim-all-bonus', async (req, res) => {
+    const account = getAuthAccount(req);
+    if (!account) {
+      res.status(401).json({ error: 'Sign in with an online account to claim the Daily Master Chest.' });
+      return;
+    }
+    const todayKey = getUtcDateKey();
+    const daily = normalizePlayerDailyState(account.profile.daily, todayKey);
+    if (daily.allBonusClaimed) {
+      res.status(409).json({ error: 'Daily Master Chest already claimed today!' });
+      return;
+    }
+    const todaysQuests = generateDailyQuestsForDate(todayKey);
+    const allClaimed = todaysQuests.every((q) => daily.claimedQuestIds.includes(q.id));
+    if (!allClaimed) {
+      res.status(400).json({ error: 'Complete and claim all 4 daily quests first!' });
+      return;
+    }
+    daily.allBonusClaimed = true;
+    account.profile.daily = daily;
+    account.profile.gems = (account.profile.gems || 0) + ALL_QUESTS_BONUS_REWARD.rewardGems;
+    for (const ri of ALL_QUESTS_BONUS_REWARD.rewardItems) {
+      account.profile.inventory[ri.itemId] = (account.profile.inventory[ri.itemId] || 0) + ri.qty;
+    }
+    await saveStore();
+    res.json({
+      ok: true,
+      bonusReward: ALL_QUESTS_BONUS_REWARD,
+      daily,
+      player: withClanFields(account.profile),
+    });
+  });
+
+  app.post('/api/quests/daily-login', async (req, res) => {
+    const account = getAuthAccount(req);
+    if (!account) {
+      res.status(401).json({ error: 'Sign in with an online account to claim Daily Login Rewards.' });
+      return;
+    }
+    const todayKey = getUtcDateKey();
+    const daily = normalizePlayerDailyState(account.profile.daily, todayKey);
+    if (daily.lastLoginClaimDate === todayKey) {
+      res.status(409).json({ error: 'You already claimed today’s Daily Login Bonus!' });
+      return;
+    }
+    const dayNumber = getNextLoginDayNumber(daily, todayKey);
+    const reward = DAILY_LOGIN_REWARDS[dayNumber - 1] || DAILY_LOGIN_REWARDS[0];
+    daily.loginStreak = dayNumber;
+    daily.lastLoginClaimDate = todayKey;
+    account.profile.daily = daily;
+    account.profile.gems = (account.profile.gems || 0) + reward.rewardGems;
+    for (const ri of reward.rewardItems) {
+      account.profile.inventory[ri.itemId] = (account.profile.inventory[ri.itemId] || 0) + ri.qty;
+    }
+    await saveStore();
+    res.json({
+      ok: true,
+      dayNumber,
+      reward,
+      daily,
+      player: withClanFields(account.profile),
+    });
+  });
+
   interface LivePlayer {
     id: string;
     username: string;
@@ -897,6 +1113,7 @@ async function startServer() {
     clientId: string;
     username: string;
     worldName: string;
+    isMod?: boolean;
     res: express.Response;
   }
 
@@ -914,6 +1131,29 @@ async function startServer() {
   const worldPlayers = new Map<string, Map<string, LivePlayer>>();
   const worldChats = new Map<string, ChatEntry[]>();
   const clanChats = new Map<string, ChatEntry[]>();
+  const activeTrades = new Map<string, TradeSessionState>();
+
+  const pruneExpiredTrades = () => {
+    const cutoff = Date.now() - 5 * 60 * 1000;
+    for (const [tid, t] of activeTrades.entries()) {
+      if (t.updatedAt < cutoff) {
+        activeTrades.delete(tid);
+      }
+    }
+  };
+
+  const findUserActiveTrade = (usernameLower: string): TradeSessionState | null => {
+    pruneExpiredTrades();
+    for (const t of activeTrades.values()) {
+      if (
+        (t.status === 'pending' || t.status === 'open') &&
+        (t.a.username.toLowerCase() === usernameLower || t.b.username.toLowerCase() === usernameLower)
+      ) {
+        return t;
+      }
+    }
+    return null;
+  };
 
   const sendWsPayload = (ws: WebSocket, eventName: string, payload: unknown): boolean => {
     if (ws.readyState !== WebSocket.OPEN) return false;
@@ -945,13 +1185,45 @@ async function startServer() {
     const map = worldPlayers.get(worldName);
     if (!map) return [];
     const now = Date.now();
-    const cutoff = now - 20000;
+    const cutoff = now - 25000;
     for (const [id, p] of map.entries()) {
       if (p.lastSeen < cutoff && !hasActiveTransport(worldName, id)) {
         map.delete(id);
       }
     }
     return Array.from(map.values());
+  };
+
+  const pendingDisconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  const scheduleDisconnectCheck = (worldName: string, clientId: string, delayMs = 2200) => {
+    if (!clientId) return;
+    const key = `${worldName}:${clientId}`;
+    const existing = pendingDisconnectTimers.get(key);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      pendingDisconnectTimers.delete(key);
+      if (hasActiveTransport(worldName, clientId)) return;
+      const pMap = worldPlayers.get(worldName);
+      const entry = pMap?.get(clientId);
+      if (!entry) return;
+      // If client sent HTTP presence recently, keep them alive via HTTP fallback pruning
+      if (Date.now() - entry.lastSeen < Math.max(delayMs, 2500)) return;
+      if (pMap?.delete(clientId)) {
+        broadcastWorldEvent(worldName, 'players', { players: pruneAndGetPlayers(worldName) });
+      }
+    }, delayMs);
+    timer.unref?.();
+    pendingDisconnectTimers.set(key, timer);
+  };
+
+  const cancelDisconnectCheck = (worldName: string, clientId: string) => {
+    const key = `${worldName}:${clientId}`;
+    const existing = pendingDisconnectTimers.get(key);
+    if (existing) {
+      clearTimeout(existing);
+      pendingDisconnectTimers.delete(key);
+    }
   };
 
   const broadcastWorldEvent = (
@@ -1112,7 +1384,9 @@ async function startServer() {
     broadcastClanEvent(clanId, 'clan_chat', { message: entry });
   };
 
-  // ================= CLAN / GUILD ROUTES =================
+  // ================= GUILD ROUTES =================
+  const GUILD_CREATE_COST = 25000;
+
   app.get('/api/clans', (req, res) => {
     const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
     const clansMap = store.clans || {};
@@ -1140,7 +1414,7 @@ async function startServer() {
   app.get('/api/clans/me', (req, res) => {
     const account = getAuthAccount(req);
     if (!account) {
-      res.status(401).json({ error: 'Log in with an account to join or create a clan.' });
+      res.status(401).json({ error: 'Log in with an account to join or create a guild.' });
       return;
     }
     const clan = getPlayerClan(account.username);
@@ -1154,11 +1428,11 @@ async function startServer() {
   app.post('/api/clans/create', async (req, res) => {
     const account = getAuthAccount(req);
     if (!account) {
-      res.status(401).json({ error: 'Log in with an online account to create a clan.' });
+      res.status(401).json({ error: 'Log in with an online account to create a guild.' });
       return;
     }
     if (getPlayerClan(account.username)) {
-      res.status(400).json({ error: 'You are already in a clan. Leave your current clan first.' });
+      res.status(400).json({ error: 'You are already in a guild. Leave your current guild first.' });
       return;
     }
     const rawName = typeof req.body?.name === 'string' ? req.body.name.trim().replace(/\s+/g, ' ') : '';
@@ -1167,11 +1441,11 @@ async function startServer() {
       typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 120) : '';
 
     if (!/^[A-Za-z0-9 _-]{3,24}$/.test(rawName)) {
-      res.status(400).json({ error: 'Clan name must be 3-24 characters (letters, numbers, spaces, - or _).' });
+      res.status(400).json({ error: 'Guild name must be 3-24 characters (letters, numbers, spaces, - or _).' });
       return;
     }
     if (!/^[A-Z0-9]{2,5}$/.test(rawTag)) {
-      res.status(400).json({ error: 'Clan tag must be 2-5 letters or numbers (e.g. FROST).' });
+      res.status(400).json({ error: 'Guild tag must be 2-5 letters or numbers (e.g. FROST).' });
       return;
     }
 
@@ -1184,11 +1458,21 @@ async function startServer() {
       res.status(409).json({
         error:
           clash.tag.toLowerCase() === rawTag.toLowerCase()
-            ? `Clan tag [${rawTag}] is already taken.`
-            : `Clan name "${rawName}" already exists.`,
+            ? `Guild tag [${rawTag}] is already taken.`
+            : `Guild name "${rawName}" already exists.`,
       });
       return;
     }
+
+    const currentGems = Math.max(0, Math.floor(account.profile.gems || 0));
+    if (currentGems < GUILD_CREATE_COST) {
+      res.status(400).json({
+        error: `Need ${GUILD_CREATE_COST.toLocaleString()} Gems to create a Guild (you have ${currentGems.toLocaleString()}).`,
+      });
+      return;
+    }
+
+    account.profile.gems = currentGems - GUILD_CREATE_COST;
 
     const nowIso = new Date().toISOString();
     const id = `clan_${rawTag.toLowerCase()}_${crypto.randomBytes(3).toString('hex')}`;
@@ -1214,7 +1498,7 @@ async function startServer() {
 
     pushClanChat(id, {
       id: `clansys_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
-      sender: 'Clan',
+      sender: 'Guild',
       clanTag: clan.tag,
       text: `${account.username} founded [${clan.tag}] ${clan.name}!`,
       kind: 'clan',
@@ -1223,6 +1507,7 @@ async function startServer() {
 
     res.status(201).json({
       clan,
+      costGems: GUILD_CREATE_COST,
       chatHistory: (clanChats.get(id) || []).slice(-30),
       player: withClanFields(account.profile),
     });
@@ -1231,20 +1516,20 @@ async function startServer() {
   app.post('/api/clans/:id/join', async (req, res) => {
     const account = getAuthAccount(req);
     if (!account) {
-      res.status(401).json({ error: 'Log in with an online account to join a clan.' });
+      res.status(401).json({ error: 'Log in with an online account to join a guild.' });
       return;
     }
     if (getPlayerClan(account.username)) {
-      res.status(400).json({ error: 'You are already in a clan. Leave your current clan first.' });
+      res.status(400).json({ error: 'You are already in a guild. Leave your current guild first.' });
       return;
     }
     const clan = store.clans?.[req.params.id];
     if (!clan) {
-      res.status(404).json({ error: 'Clan not found.' });
+      res.status(404).json({ error: 'Guild not found.' });
       return;
     }
     if (clan.members.length >= 60) {
-      res.status(400).json({ error: 'This clan has reached its 60 member cap.' });
+      res.status(400).json({ error: 'This guild has reached its 60 member cap.' });
       return;
     }
     const nowIso = new Date().toISOString();
@@ -1259,7 +1544,7 @@ async function startServer() {
     broadcastClanEvent(clan.id, 'clan_update', { clan });
     pushClanChat(clan.id, {
       id: `clansys_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
-      sender: 'Clan',
+      sender: 'Guild',
       clanTag: clan.tag,
       text: `${account.username} joined [${clan.tag}] ${clan.name}!`,
       kind: 'clan',
@@ -1281,7 +1566,7 @@ async function startServer() {
     }
     const clan = getPlayerClan(account.username);
     if (!clan) {
-      res.status(404).json({ error: 'You are not in a clan.' });
+      res.status(404).json({ error: 'You are not in a guild.' });
       return;
     }
     const lower = account.username.toLowerCase();
@@ -1316,9 +1601,9 @@ async function startServer() {
     broadcastClanEvent(clan.id, 'clan_update', { clan });
     pushClanChat(clan.id, {
       id: `clansys_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
-      sender: 'Clan',
+      sender: 'Guild',
       clanTag: clan.tag,
-      text: `${account.username} left the clan.`,
+      text: `${account.username} left the guild.`,
       kind: 'clan',
       timestamp: Date.now(),
     });
@@ -1334,12 +1619,12 @@ async function startServer() {
     }
     const clan = getPlayerClan(account.username);
     if (!clan) {
-      res.status(404).json({ error: 'You are not in a clan.' });
+      res.status(404).json({ error: 'You are not in a guild.' });
       return;
     }
     const actor = clan.members.find((m) => m.username.toLowerCase() === account.username.toLowerCase());
     if (!actor || (actor.role !== 'leader' && actor.role !== 'officer')) {
-      res.status(403).json({ error: 'Only the Clan Leader or Officers can manage the clan.' });
+      res.status(403).json({ error: 'Only the Guild Leader or Officers can manage the guild.' });
       return;
     }
 
@@ -1358,17 +1643,17 @@ async function startServer() {
 
     const targetMember = clan.members.find((m) => m.username.toLowerCase() === targetName.toLowerCase());
     if (!targetMember) {
-      res.status(404).json({ error: 'Member not found in your clan.' });
+      res.status(404).json({ error: 'Member not found in your guild.' });
       return;
     }
     if (targetMember.username.toLowerCase() === account.username.toLowerCase()) {
-      res.status(400).json({ error: 'Use Leave Clan instead.' });
+      res.status(400).json({ error: 'Use Leave Guild instead.' });
       return;
     }
 
     if (action === 'promote' || action === 'demote') {
       if (actor.role !== 'leader') {
-        res.status(403).json({ error: 'Only the Clan Leader can promote or demote members.' });
+        res.status(403).json({ error: 'Only the Guild Leader can promote or demote members.' });
         return;
       }
       targetMember.role = action === 'promote' ? 'officer' : 'member';
@@ -1377,7 +1662,7 @@ async function startServer() {
       broadcastClanEvent(clan.id, 'clan_update', { clan });
       pushClanChat(clan.id, {
         id: `clansys_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
-        sender: 'Clan',
+        sender: 'Guild',
         clanTag: clan.tag,
         text: `${account.username} ${action === 'promote' ? 'promoted' : 'demoted'} ${targetMember.username} to ${targetMember.role}.`,
         kind: 'clan',
@@ -1404,9 +1689,9 @@ async function startServer() {
       broadcastClanEvent(clan.id, 'clan_update', { clan });
       pushClanChat(clan.id, {
         id: `clansys_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
-        sender: 'Clan',
+        sender: 'Guild',
         clanTag: clan.tag,
-        text: `${account.username} removed ${targetMember.username} from the clan.`,
+        text: `${account.username} removed ${targetMember.username} from the guild.`,
         kind: 'clan',
         timestamp: Date.now(),
       });
@@ -1414,18 +1699,18 @@ async function startServer() {
       return;
     }
 
-    res.status(400).json({ error: 'Unknown clan management action.' });
+    res.status(400).json({ error: 'Unknown guild management action.' });
   });
 
   app.post('/api/clans/chat', (req, res) => {
     const account = getAuthAccount(req);
     if (!account) {
-      res.status(401).json({ error: 'Log in with an online account to use clan chat.' });
+      res.status(401).json({ error: 'Log in with an online account to use guild chat.' });
       return;
     }
     const clan = getPlayerClan(account.username);
     if (!clan) {
-      res.status(404).json({ error: 'Join or create a clan first to use clan chat.' });
+      res.status(404).json({ error: 'Join or create a guild first to use guild chat.' });
       return;
     }
     const userKey = account.username.toLowerCase();
@@ -1446,7 +1731,7 @@ async function startServer() {
         ? req.body.world.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18)
         : undefined;
     if (!text) {
-      res.status(400).json({ error: 'Empty clan message.' });
+      res.status(400).json({ error: 'Empty guild message.' });
       return;
     }
     const entry: ChatEntry = {
@@ -1462,15 +1747,106 @@ async function startServer() {
     res.json({ ok: true, message: entry });
   });
 
-  app.get('/api/worlds', (_req, res) => {
-    const list = Object.values(store.worlds).map((w) => ({
-      name: w.name,
-      theme: w.theme,
-      owner: w.invisibleLock ? null : w.owner,
-      locked: w.invisibleLock ? false : Boolean(w.worldLockPos),
-      onlineCount: pruneAndGetPlayers(w.name).length,
-      updatedAt: w.updatedAt,
-    }));
+  app.get('/api/clans/online', (req, res) => {
+    const account = getAuthAccount(req);
+    if (!account) {
+      res.status(401).json({ error: 'Sign in with an online account to view online guildmates.' });
+      return;
+    }
+    const clan = getPlayerClan(account.username);
+    if (!clan) {
+      res.status(404).json({ error: 'You are not in a guild.' });
+      return;
+    }
+    const memberSet = new Map(clan.members.map((m) => [m.username.toLowerCase(), m]));
+    const onlineMap = new Map<string, { username: string; role: ClanRole; world: string }>();
+    const allWorldNames = new Set<string>([
+      ...worldPlayers.keys(),
+      ...worldSubscribers.keys(),
+      ...worldWsClients.keys(),
+    ]);
+    for (const wName of allWorldNames) {
+      for (const p of pruneAndGetPlayers(wName)) {
+        const key = p.username.toLowerCase();
+        const mem = memberSet.get(key);
+        if (mem && !onlineMap.has(key)) {
+          onlineMap.set(key, { username: mem.username, role: mem.role, world: wName });
+        }
+      }
+      const subs = worldSubscribers.get(wName);
+      if (subs) {
+        for (const sub of subs) {
+          const key = sub.username.toLowerCase();
+          const mem = memberSet.get(key);
+          if (mem && !onlineMap.has(key)) {
+            onlineMap.set(key, { username: mem.username, role: mem.role, world: wName });
+          }
+        }
+      }
+      const wsSubs = worldWsClients.get(wName);
+      if (wsSubs) {
+        for (const sub of wsSubs) {
+          if (sub.ws.readyState !== WebSocket.OPEN) continue;
+          const key = sub.username.toLowerCase();
+          const mem = memberSet.get(key);
+          if (mem && !onlineMap.has(key)) {
+            onlineMap.set(key, { username: mem.username, role: mem.role, world: wName });
+          }
+        }
+      }
+    }
+    res.json({
+      clan: { id: clan.id, tag: clan.tag, name: clan.name },
+      online: Array.from(onlineMap.values()),
+    });
+  });
+
+  const findOnlineUserLocation = (targetLower: string): { username: string; world: string } | null => {
+    const allWorldNames = new Set<string>([
+      ...worldPlayers.keys(),
+      ...worldSubscribers.keys(),
+      ...worldWsClients.keys(),
+    ]);
+    for (const wName of allWorldNames) {
+      for (const p of pruneAndGetPlayers(wName)) {
+        if (p.username.toLowerCase() === targetLower) {
+          return { username: p.username, world: wName };
+        }
+      }
+      const subs = worldSubscribers.get(wName);
+      if (subs) {
+        for (const sub of subs) {
+          if (sub.username.toLowerCase() === targetLower) {
+            return { username: sub.username, world: wName };
+          }
+        }
+      }
+      const wsSubs = worldWsClients.get(wName);
+      if (wsSubs) {
+        for (const sub of wsSubs) {
+          if (sub.ws.readyState === WebSocket.OPEN && sub.username.toLowerCase() === targetLower) {
+            return { username: sub.username, world: wName };
+          }
+        }
+      }
+    }
+    return null;
+  };
+
+  app.get('/api/worlds', (req, res) => {
+    const authAcc = getAuthAccount(req);
+    const modViewer = isModAccount(authAcc);
+    const list = Object.values(store.worlds)
+      .filter((w) => modViewer || !store.bannedWorlds?.[w.name])
+      .map((w) => ({
+        name: w.name,
+        theme: w.theme,
+        owner: w.invisibleLock ? null : w.owner,
+        locked: w.invisibleLock ? false : Boolean(w.worldLockPos),
+        banned: Boolean(store.bannedWorlds?.[w.name]),
+        onlineCount: pruneAndGetPlayers(w.name).length,
+        updatedAt: w.updatedAt,
+      }));
     res.json({ worlds: list });
   });
 
@@ -1515,6 +1891,18 @@ async function startServer() {
   app.get('/api/worlds/:name', async (req, res) => {
     const raw = req.params.name || 'START';
     const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
+    const authAcc = getAuthAccount(req);
+    const modViewer = isModAccount(authAcc);
+    const worldBan = store.bannedWorlds?.[clean];
+    if (worldBan && !modViewer) {
+      res.status(403).json({
+        error: `World "${clean}" is banned by ${worldBan.bannedBy}: ${worldBan.reason} (Mods only).`,
+        worldBanned: true,
+        bannedBy: worldBan.bannedBy,
+        reason: worldBan.reason,
+      });
+      return;
+    }
     if (!store.worlds[clean]) {
       store.worlds[clean] = createInitialWorld(clean);
       await saveStore();
@@ -1522,6 +1910,8 @@ async function startServer() {
     res.json({
       world: store.worlds[clean],
       players: pruneAndGetPlayers(clean),
+      chatHistory: (worldChats.get(clean) || []).slice(-20),
+      ...(worldBan ? { bannedWorld: worldBan } : {}),
     });
   });
 
@@ -1529,23 +1919,43 @@ async function startServer() {
     const raw = req.params.name || 'START';
     const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
     const clientId = typeof req.query.clientId === 'string' ? req.query.clientId.slice(0, 64) : '';
-    const username = typeof req.query.username === 'string' ? req.query.username.slice(0, 24) : 'Player';
+    const streamToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+    const streamSessionKey = streamToken && !streamToken.startsWith('local_') ? store.sessions[streamToken] : undefined;
+    const streamAcc = (streamSessionKey ? store.accounts[streamSessionKey] : null) || getAuthAccount(req);
+    const streamIsMod = isModAccount(streamAcc);
+    const username =
+      streamAcc?.username ||
+      (typeof req.query.username === 'string' ? req.query.username.slice(0, 24) : 'Player') ||
+      'Player';
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
-    res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
     res.write(':connected\n\n');
 
     if (clientId) {
+      cancelDisconnectCheck(clean, clientId);
       removeClientFromOtherWorlds(clientId, clean);
     }
 
     if (!worldSubscribers.has(clean)) {
       worldSubscribers.set(clean, new Set());
     }
-    const sub: StreamSubscriber = { clientId, username, worldName: clean, res };
+    const sub: StreamSubscriber = { clientId, username, worldName: clean, isMod: streamIsMod, res };
+    const worldBan = store.bannedWorlds?.[clean];
+    if (worldBan && !streamIsMod) {
+      res.write(
+        `event: force_kick\ndata: ${JSON.stringify({
+          kind: 'world_ban',
+          world: clean,
+          by: worldBan.bannedBy,
+          reason: worldBan.reason,
+        })}\n\n`,
+      );
+      res.end();
+      return;
+    }
     const ban = store.bannedUsers?.[username.toLowerCase()];
     if (ban) {
       res.write(
@@ -1581,13 +1991,14 @@ async function startServer() {
       } catch {
         clearInterval(keepAlive);
       }
-    }, 15000);
+    }, 12000);
 
     req.on('close', () => {
       clearInterval(keepAlive);
       worldSubscribers.get(clean)?.delete(sub);
-      if (clientId && !hasActiveTransport(clean, clientId) && worldPlayers.get(clean)?.delete(clientId)) {
-        broadcastWorldEvent(clean, 'players', { players: pruneAndGetPlayers(clean) });
+      if (clientId && !hasActiveTransport(clean, clientId)) {
+        // Grace period prevents dropping player while upgrading from SSE to WebSocket
+        scheduleDisconnectCheck(clean, clientId, 2200);
       }
     });
   });
@@ -1618,11 +2029,16 @@ async function startServer() {
       res.status(400).json({ error: 'Missing clientId' });
       return;
     }
+    if (store.bannedWorlds?.[clean] && !isModAccount(authAcc)) {
+      res.status(403).json({ error: `World "${clean}" is banned (Mods only).`, worldBanned: true });
+      return;
+    }
     if (store.bannedUsers?.[username.toLowerCase()]) {
       res.status(403).json({ error: 'Banned' });
       return;
     }
 
+    cancelDisconnectCheck(clean, clientId);
     removeClientFromOtherWorlds(clientId, clean);
 
     if (!worldPlayers.has(clean)) {
@@ -1655,6 +2071,54 @@ async function startServer() {
     res.json({ ok: true, players: pruneAndGetPlayers(clean) });
   });
 
+  app.post('/api/worlds/:name/leave', express.text({ type: 'text/plain', limit: '4kb' }), (req, res) => {
+    const raw = req.params.name || 'START';
+    const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
+    let parsedBody: Record<string, unknown> | null =
+      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : null;
+    if (!parsedBody && typeof req.body === 'string') {
+      try {
+        parsedBody = JSON.parse(req.body) as Record<string, unknown>;
+      } catch {
+        parsedBody = null;
+      }
+    }
+    const clientId = typeof parsedBody?.clientId === 'string' ? parsedBody.clientId.slice(0, 64) : '';
+    if (clientId) {
+      cancelDisconnectCheck(clean, clientId);
+      const wsSubs = worldWsClients.get(clean);
+      if (wsSubs) {
+        for (const sub of wsSubs) {
+          if (sub.clientId === clientId) {
+            wsSubs.delete(sub);
+            try {
+              sub.ws.close();
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+      const sseSubs = worldSubscribers.get(clean);
+      if (sseSubs) {
+        for (const sub of sseSubs) {
+          if (sub.clientId === clientId) {
+            sseSubs.delete(sub);
+            try {
+              sub.res.end();
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+      if (worldPlayers.get(clean)?.delete(clientId)) {
+        broadcastWorldEvent(clean, 'players', { players: pruneAndGetPlayers(clean) });
+      }
+    }
+    res.json({ ok: true });
+  });
+
   app.post('/api/worlds/:name/chat', (req, res) => {
     const raw = req.params.name || 'START';
     const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
@@ -1669,6 +2133,10 @@ async function startServer() {
 
     if (!text) {
       res.status(400).json({ error: 'Empty message' });
+      return;
+    }
+    if (store.bannedWorlds?.[clean] && !isModAccount(authAcc)) {
+      res.status(403).json({ error: `World "${clean}" is banned (Mods only).`, worldBanned: true });
       return;
     }
     const userKey = username.toLowerCase();
@@ -1762,6 +2230,10 @@ async function startServer() {
   app.post('/api/worlds/:name/drop', async (req, res) => {
     const raw = req.params.name || 'START';
     const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
+    if (store.bannedWorlds?.[clean] && !isModAccount(getAuthAccount(req))) {
+      res.status(403).json({ error: `World "${clean}" is banned (Mods only).`, worldBanned: true });
+      return;
+    }
     const existing = store.worlds[clean] || createInitialWorld(clean);
     const itemId = typeof req.body?.itemId === 'string' ? req.body.itemId.trim().slice(0, 40) : '';
     const countRaw = Number(req.body?.count);
@@ -1803,6 +2275,10 @@ async function startServer() {
   app.post('/api/worlds/:name/pickup', async (req, res) => {
     const raw = req.params.name || 'START';
     const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
+    if (store.bannedWorlds?.[clean] && !isModAccount(getAuthAccount(req))) {
+      res.status(403).json({ error: `World "${clean}" is banned (Mods only).`, worldBanned: true });
+      return;
+    }
     const existing = store.worlds[clean];
     const dropId = typeof req.body?.dropId === 'string' ? req.body.dropId : '';
     if (!existing || !Array.isArray(existing.droppedItems) || !dropId) {
@@ -1839,7 +2315,7 @@ async function startServer() {
     }
     account.profile.inventory[itemId] = (account.profile.inventory[itemId] || 0) + count;
     await saveStore();
-    res.json({ ok: true, itemId, count, player: account.profile });
+    res.json({ ok: true, itemId, count, player: withClanFields(account.profile) });
   });
 
   app.post('/api/mod/command', async (req, res) => {
@@ -1859,19 +2335,253 @@ async function startServer() {
     const minutesRaw = Number(req.body?.minutes);
     const minutes = Number.isFinite(minutesRaw) ? Math.min(1440, Math.max(1, Math.floor(minutesRaw))) : 10;
 
+    if (!store.bannedUsers) store.bannedUsers = {};
+    if (!store.bannedWorlds) store.bannedWorlds = {};
+    if (!store.mutedUsers) store.mutedUsers = {};
+
+    // Commands that operate on worlds or current world without needing a player target
+    if (command === 'bannedworlds') {
+      const worlds = Object.values(store.bannedWorlds).sort((a, b) => b.bannedAt - a.bannedAt);
+      res.json({ ok: true, worlds });
+      return;
+    }
+
+    if (command === 'reports') {
+      const reports = (store.reports || []).slice(-12).reverse();
+      res.json({ ok: true, reports });
+      return;
+    }
+
+    if (command === 'banworld') {
+      const cleanTargetWorld = targetRaw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18);
+      if (!cleanTargetWorld) {
+        res.status(400).json({ error: 'Usage: /banworld <WORLD_NAME> [reason]' });
+        return;
+      }
+      store.bannedWorlds[cleanTargetWorld] = {
+        worldName: cleanTargetWorld,
+        reason,
+        bannedBy: account.username,
+        bannedAt: Date.now(),
+      };
+      // Force kick every non-mod visitor inside that world immediately; Studio Mods may remain or enter
+      const kickPayload = {
+        kind: 'world_ban',
+        world: cleanTargetWorld,
+        by: account.username,
+        reason,
+      };
+      const sseSubs = worldSubscribers.get(cleanTargetWorld);
+      if (sseSubs) {
+        for (const sub of Array.from(sseSubs)) {
+          if (sub.isMod) continue;
+          try {
+            sub.res.write(`event: force_kick\ndata: ${JSON.stringify(kickPayload)}\n\n`);
+            sub.res.end();
+          } catch {
+            // ignore
+          }
+          sseSubs.delete(sub);
+        }
+      }
+      const wsSubs = worldWsClients.get(cleanTargetWorld);
+      if (wsSubs) {
+        for (const sub of Array.from(wsSubs)) {
+          if (isModAccount(sub.account)) continue;
+          sendWsPayload(sub.ws, 'force_kick', kickPayload);
+          try {
+            sub.ws.close();
+          } catch {
+            // ignore
+          }
+          wsSubs.delete(sub);
+        }
+      }
+      const activePlayers = worldPlayers.get(cleanTargetWorld);
+      if (activePlayers) {
+        for (const [cid, lp] of Array.from(activePlayers.entries())) {
+          const lpAcc = store.accounts[lp.username.toLowerCase()];
+          if (!isModAccount(lpAcc)) {
+            activePlayers.delete(cid);
+          }
+        }
+        broadcastWorldEvent(cleanTargetWorld, 'players', { players: pruneAndGetPlayers(cleanTargetWorld) });
+      }
+      await saveStore();
+      broadcastAllWorldsEvent('chat', {
+        message: {
+          id: `mod_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+          sender: 'System',
+          text: `World ${cleanTargetWorld} was banned by ${account.username} (${reason}).`,
+          kind: 'system',
+          timestamp: Date.now(),
+        },
+      });
+      res.json({ ok: true, message: `Banned world ${cleanTargetWorld} (${reason}).` });
+      return;
+    }
+
+    if (command === 'unbanworld') {
+      const cleanTargetWorld = targetRaw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18);
+      if (!cleanTargetWorld) {
+        res.status(400).json({ error: 'Usage: /unbanworld <WORLD_NAME>' });
+        return;
+      }
+      if (!store.bannedWorlds[cleanTargetWorld]) {
+        res.status(404).json({ error: `World "${cleanTargetWorld}" is not banned.` });
+        return;
+      }
+      delete store.bannedWorlds[cleanTargetWorld];
+      await saveStore();
+      res.json({ ok: true, message: `Unbanned world ${cleanTargetWorld}.` });
+      return;
+    }
+
+    if (command === 'announce') {
+      const text = typeof req.body?.text === 'string' ? req.body.text.trim().slice(0, 220) : '';
+      if (!text) {
+        res.status(400).json({ error: 'Usage: /announce <message>' });
+        return;
+      }
+      const entry: ChatEntry = {
+        id: `modann_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+        sender: `MOD ${account.username}`,
+        text,
+        kind: 'sb',
+        world: worldClean,
+        timestamp: Date.now(),
+      };
+      broadcastAllWorldsEvent('super_broadcast', { message: entry });
+      res.json({ ok: true, message: 'Sent global staff announcement!' });
+      return;
+    }
+
+    if (command === 'clearworlddrops') {
+      const w = store.worlds[worldClean];
+      if (!w) {
+        res.status(404).json({ error: 'World not found.' });
+        return;
+      }
+      const clearedCount = Array.isArray(w.droppedItems) ? w.droppedItems.length : 0;
+      w.droppedItems = [];
+      w.updatedAt = new Date().toISOString();
+      await saveStore();
+      broadcastWorldEvent(worldClean, 'drops_update', { droppedItems: [] });
+      res.json({ ok: true, message: `Cleared ${clearedCount} dropped item stacks in ${worldClean}.` });
+      return;
+    }
+
     if (!targetRaw) {
       res.status(400).json({ error: 'Specify a target player name.' });
       return;
     }
     const targetKey = targetRaw.toLowerCase();
+    const isSelfMod = targetKey === account.username.toLowerCase();
+
+    if (command === 'inspect') {
+      const targetAcc = store.accounts[targetKey];
+      const onlineLoc = findOnlineUserLocation(targetKey);
+      if (!targetAcc && !onlineLoc) {
+        res.status(404).json({ error: `No account or online player found for "${targetRaw}".` });
+        return;
+      }
+      const clan = getPlayerClan(targetAcc?.username || onlineLoc?.username || targetRaw);
+      const isBanned = Boolean(store.bannedUsers[targetKey]);
+      const mute = store.mutedUsers[targetKey];
+      const mutedMins = mute && mute.until > Date.now() ? Math.ceil((mute.until - Date.now()) / 60000) : 0;
+      res.json({
+        ok: true,
+        info: {
+          username: targetAcc?.username || onlineLoc?.username || targetRaw,
+          onlineWorld: onlineLoc?.world || null,
+          gems: targetAcc?.profile?.gems ?? null,
+          clanTag: clan?.tag || null,
+          clanName: clan?.name || null,
+          uniqueItems: targetAcc ? Object.values(targetAcc.profile.inventory).filter((n) => n > 0).length : 0,
+          isBanned,
+          mutedMins,
+        },
+      });
+      return;
+    }
+
+    if (command === 'givegems') {
+      const targetAcc = store.accounts[targetKey];
+      if (!targetAcc) {
+        res.status(404).json({ error: `Player account "${targetRaw}" not found.` });
+        return;
+      }
+      const amtRaw = Number(req.body?.amount);
+      const amount = Number.isFinite(amtRaw) ? Math.floor(amtRaw) : 0;
+      if (amount < 1 || amount > 10000000) {
+        res.status(400).json({ error: 'Amount must be between 1 and 10,000,000 Gems.' });
+        return;
+      }
+      targetAcc.profile.gems = (targetAcc.profile.gems || 0) + amount;
+      await saveStore();
+      const updatedProfile = withClanFields(targetAcc.profile);
+      sendDirectEventToUser(targetKey, 'profile_sync', {
+        player: updatedProfile,
+        notice: `Mod ${account.username} gifted you +${amount.toLocaleString()} Gems!`,
+      });
+      res.json({
+        ok: true,
+        message: `Gifted +${amount.toLocaleString()} Gems to ${targetAcc.username}.`,
+        ...(isSelfMod ? { player: updatedProfile } : {}),
+      });
+      return;
+    }
+
+    if (command === 'goto') {
+      const loc = findOnlineUserLocation(targetKey);
+      if (!loc) {
+        res.status(404).json({ error: `${targetRaw} is not online right now.` });
+        return;
+      }
+      res.json({ ok: true, targetWorld: loc.world, username: loc.username, message: `Warping to ${loc.username} in ${loc.world}...` });
+      return;
+    }
+
+    if (command === 'pull') {
+      const hitName = sendDirectEventToUser(targetKey, 'force_warp', {
+        world: worldClean,
+        by: account.username,
+      });
+      if (!hitName) {
+        res.status(404).json({ error: `${displayTargetFromKey(targetRaw)} is not online right now.` });
+        return;
+      }
+      pushWorldChat(worldClean, {
+        id: `mod_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        sender: 'System',
+        text: `${account.username} summoned ${hitName} to ${worldClean}.`,
+        kind: 'system',
+        timestamp: Date.now(),
+      });
+      res.json({ ok: true, message: `Pulled ${hitName} into ${worldClean}!` });
+      return;
+    }
+
+    if (command === 'warn') {
+      const warnText = typeof req.body?.text === 'string' && req.body.text.trim() ? req.body.text.trim().slice(0, 140) : reason;
+      const hitName = sendDirectEventToUser(targetKey, 'mod_warn', {
+        by: account.username,
+        message: warnText,
+      });
+      if (!hitName) {
+        res.status(404).json({ error: `${targetRaw} is not online right now.` });
+        return;
+      }
+      res.json({ ok: true, message: `Sent warning to ${hitName}.` });
+      return;
+    }
+
     if (STUDIO_GEM_BONUS_ACCOUNTS.has(targetKey)) {
       res.status(400).json({ error: 'Cannot moderate another Studio Founder.' });
       return;
     }
 
     const displayTarget = store.accounts[targetKey]?.username || targetRaw;
-    if (!store.bannedUsers) store.bannedUsers = {};
-    if (!store.mutedUsers) store.mutedUsers = {};
 
     if (command === 'ban') {
       store.bannedUsers[targetKey] = {
@@ -1987,6 +2697,10 @@ async function startServer() {
     }
 
     res.status(400).json({ error: 'Unknown mod command.' });
+
+    function displayTargetFromKey(raw: string): string {
+      return store.accounts[raw.toLowerCase()]?.username || raw;
+    }
   });
 
   app.post('/api/worlds/:name/kick', (req, res) => {
@@ -2094,6 +2808,562 @@ async function startServer() {
       timestamp: Date.now(),
     });
     res.json({ ok: true, message: `Kicked ${kickedName} from ${clean}.` });
+  });
+
+  // Lookup player's primary owned world for "Warp Main World" button
+  app.get('/api/player/:username/main-world', (req, res) => {
+    const targetRaw = String(req.params.username || '').trim().slice(0, 24);
+    if (!targetRaw) {
+      res.status(400).json({ error: 'Specify a player name.' });
+      return;
+    }
+    const requesterAcc = getAuthAccount(req);
+    const requesterIsMod = isModAccount(requesterAcc);
+    const targetLower = targetRaw.toLowerCase();
+    const targetCleanWorld = targetRaw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18);
+
+    const ownedWorlds = Object.values(store.worlds).filter((w) => {
+      if (!w.owner || w.owner.toLowerCase() !== targetLower) return false;
+      if (store.bannedWorlds?.[w.name] && !requesterIsMod) return false;
+      if (w.invisibleLock && !requesterIsMod && targetLower !== requesterAcc?.username.toLowerCase()) {
+        // Keep starter invisible worlds named cleanly like BITDAWN / MAILBOX discoverable if exact name matches
+        return w.name === targetCleanWorld;
+      }
+      return true;
+    });
+
+    const exactOwned = ownedWorlds.find((w) => w.name === targetCleanWorld);
+    if (exactOwned) {
+      res.json({ ok: true, mainWorld: exactOwned.name, owned: true });
+      return;
+    }
+    if (ownedWorlds.length > 0) {
+      const sorted = [...ownedWorlds].sort((a, b) =>
+        b.updatedAt.localeCompare(a.updatedAt),
+      );
+      res.json({ ok: true, mainWorld: sorted[0].name, owned: true });
+      return;
+    }
+
+    // Fallback to player's namesake world if unbanned & valid
+    if (targetCleanWorld) {
+      if (store.bannedWorlds?.[targetCleanWorld] && !requesterIsMod) {
+        res.status(403).json({
+          error: `${targetRaw}'s main world (${targetCleanWorld}) is banned by Staff.`,
+        });
+        return;
+      }
+      res.json({ ok: true, mainWorld: targetCleanWorld, owned: Boolean(store.worlds[targetCleanWorld]) });
+      return;
+    }
+
+    res.json({ ok: true, mainWorld: 'START', owned: false });
+  });
+
+  // Persistent Friend List & Live Friend Requests
+  app.get('/api/friends', (req, res) => {
+    const account = getAuthAccount(req);
+    if (!account) {
+      res.status(401).json({ error: 'Sign in to use the Friends system.' });
+      return;
+    }
+    const friendsList = Array.isArray(account.profile.friends) ? account.profile.friends : [];
+    const incoming = Array.isArray(account.profile.friendRequests) ? account.profile.friendRequests : [];
+    const friends = friendsList.map((fname) => {
+      const loc = findOnlineUserLocation(fname.toLowerCase());
+      return {
+        username: store.accounts[fname.toLowerCase()]?.username || fname,
+        onlineWorld: loc?.world || null,
+      };
+    });
+    res.json({ ok: true, friends, incomingRequests: incoming });
+  });
+
+  app.post('/api/friends/request', async (req, res) => {
+    const account = getAuthAccount(req);
+    if (!account) {
+      res.status(401).json({ error: 'Sign in with a registered account to add friends.' });
+      return;
+    }
+    const targetRaw = typeof req.body?.targetUsername === 'string' ? req.body.targetUsername.trim().slice(0, 24) : '';
+    if (!targetRaw) {
+      res.status(400).json({ error: 'Specify a player name to add.' });
+      return;
+    }
+    const targetKey = targetRaw.toLowerCase();
+    if (targetKey === account.username.toLowerCase()) {
+      res.status(400).json({ error: 'You cannot add yourself as a friend.' });
+      return;
+    }
+    const targetAcc = store.accounts[targetKey];
+    if (!targetAcc) {
+      res.status(404).json({ error: `"${targetRaw}" is playing as a Guest. Only registered accounts can be added as friends.` });
+      return;
+    }
+
+    if (!Array.isArray(account.profile.friends)) account.profile.friends = [];
+    if (!Array.isArray(account.profile.friendRequests)) account.profile.friendRequests = [];
+    if (!Array.isArray(targetAcc.profile.friends)) targetAcc.profile.friends = [];
+    if (!Array.isArray(targetAcc.profile.friendRequests)) targetAcc.profile.friendRequests = [];
+
+    if (account.profile.friends.some((f) => f.toLowerCase() === targetKey)) {
+      res.json({ ok: true, status: 'already_friends', player: withClanFields(account.profile) });
+      return;
+    }
+
+    // Mutual auto-accept if target already sent caller a friend request
+    if (account.profile.friendRequests.some((r) => r.toLowerCase() === targetKey)) {
+      account.profile.friendRequests = account.profile.friendRequests.filter((r) => r.toLowerCase() !== targetKey);
+      if (!account.profile.friends.some((f) => f.toLowerCase() === targetKey)) {
+        account.profile.friends.push(targetAcc.username);
+      }
+      if (!targetAcc.profile.friends.some((f) => f.toLowerCase() === account.username.toLowerCase())) {
+        targetAcc.profile.friends.push(account.username);
+      }
+      targetAcc.profile.friendRequests = targetAcc.profile.friendRequests.filter(
+        (r) => r.toLowerCase() !== account.username.toLowerCase(),
+      );
+      await saveStore();
+      sendDirectEventToUser(targetKey, 'profile_sync', {
+        player: withClanFields(targetAcc.profile),
+        notice: `${account.username} accepted your friend request!`,
+      });
+      res.json({ ok: true, status: 'accepted', player: withClanFields(account.profile) });
+      return;
+    }
+
+    if (targetAcc.profile.friendRequests.some((r) => r.toLowerCase() === account.username.toLowerCase())) {
+      res.json({ ok: true, status: 'pending', player: withClanFields(account.profile) });
+      return;
+    }
+
+    targetAcc.profile.friendRequests.push(account.username);
+    await saveStore();
+
+    sendDirectEventToUser(targetKey, 'friend_request', {
+      from: account.username,
+      player: withClanFields(targetAcc.profile),
+    });
+
+    res.json({ ok: true, status: 'sent', target: targetAcc.username, player: withClanFields(account.profile) });
+  });
+
+  app.post('/api/friends/respond', async (req, res) => {
+    const account = getAuthAccount(req);
+    if (!account) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const fromRaw = typeof req.body?.fromUsername === 'string' ? req.body.fromUsername.trim().slice(0, 24) : '';
+    const accept = Boolean(req.body?.accept);
+    if (!fromRaw) {
+      res.status(400).json({ error: 'Specify fromUsername.' });
+      return;
+    }
+    const fromKey = fromRaw.toLowerCase();
+    if (!Array.isArray(account.profile.friends)) account.profile.friends = [];
+    if (!Array.isArray(account.profile.friendRequests)) account.profile.friendRequests = [];
+
+    account.profile.friendRequests = account.profile.friendRequests.filter((r) => r.toLowerCase() !== fromKey);
+    const fromAcc = store.accounts[fromKey];
+    if (accept && fromAcc) {
+      if (!account.profile.friends.some((f) => f.toLowerCase() === fromKey)) {
+        account.profile.friends.push(fromAcc.username);
+      }
+      if (!Array.isArray(fromAcc.profile.friends)) fromAcc.profile.friends = [];
+      if (!fromAcc.profile.friends.some((f) => f.toLowerCase() === account.username.toLowerCase())) {
+        fromAcc.profile.friends.push(account.username);
+      }
+      sendDirectEventToUser(fromKey, 'profile_sync', {
+        player: withClanFields(fromAcc.profile),
+        notice: `${account.username} added you as a friend!`,
+      });
+    }
+    await saveStore();
+    res.json({ ok: true, accepted: accept, player: withClanFields(account.profile) });
+  });
+
+  app.post('/api/friends/remove', async (req, res) => {
+    const account = getAuthAccount(req);
+    if (!account) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const targetRaw = typeof req.body?.targetUsername === 'string' ? req.body.targetUsername.trim().slice(0, 24) : '';
+    const targetKey = targetRaw.toLowerCase();
+    if (!targetKey) {
+      res.status(400).json({ error: 'Specify targetUsername.' });
+      return;
+    }
+    account.profile.friends = (account.profile.friends || []).filter((f) => f.toLowerCase() !== targetKey);
+    const targetAcc = store.accounts[targetKey];
+    if (targetAcc && Array.isArray(targetAcc.profile.friends)) {
+      targetAcc.profile.friends = targetAcc.profile.friends.filter(
+        (f) => f.toLowerCase() !== account.username.toLowerCase(),
+      );
+      sendDirectEventToUser(targetKey, 'profile_sync', {
+        player: withClanFields(targetAcc.profile),
+      });
+    }
+    await saveStore();
+    res.json({ ok: true, player: withClanFields(account.profile) });
+  });
+
+  // Live P2P Player-to-Player Trading
+  app.post('/api/trade/request', (req, res) => {
+    const account = getAuthAccount(req);
+    if (!account) {
+      res.status(401).json({ error: 'Sign in with a registered account to trade safely.' });
+      return;
+    }
+    const targetRaw = typeof req.body?.targetUsername === 'string' ? req.body.targetUsername.trim().slice(0, 24) : '';
+    const targetKey = targetRaw.toLowerCase();
+    if (!targetKey || targetKey === account.username.toLowerCase()) {
+      res.status(400).json({ error: 'Select another player to trade with.' });
+      return;
+    }
+    const targetAcc = store.accounts[targetKey];
+    if (!targetAcc) {
+      res.status(404).json({ error: `${targetRaw} is playing as a Guest and cannot hold persistent trade items.` });
+      return;
+    }
+    const targetOnline = findOnlineUserLocation(targetKey);
+    if (!targetOnline) {
+      res.status(404).json({ error: `${targetAcc.username} is offline right now.` });
+      return;
+    }
+    if (findUserActiveTrade(account.username.toLowerCase())) {
+      res.status(409).json({ error: 'Finish or cancel your current trade before starting a new one.' });
+      return;
+    }
+    if (findUserActiveTrade(targetKey)) {
+      res.status(409).json({ error: `${targetAcc.username} is busy in another trade right now.` });
+      return;
+    }
+
+    const trade: TradeSessionState = {
+      id: `tr_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+      status: 'pending',
+      a: { username: account.username, items: {}, gems: 0, confirmed: false },
+      b: { username: targetAcc.username, items: {}, gems: 0, confirmed: false },
+      updatedAt: Date.now(),
+    };
+    activeTrades.set(trade.id, trade);
+
+    sendDirectEventToUser(targetKey, 'trade_invite', {
+      trade,
+      from: account.username,
+    });
+    res.json({ ok: true, trade });
+  });
+
+  app.post('/api/trade/respond', (req, res) => {
+    const account = getAuthAccount(req);
+    if (!account) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const tradeId = typeof req.body?.tradeId === 'string' ? req.body.tradeId : '';
+    const accept = Boolean(req.body?.accept);
+    const trade = activeTrades.get(tradeId);
+    if (!trade || trade.status !== 'pending') {
+      res.status(404).json({ error: 'Trade invite expired or was cancelled.' });
+      return;
+    }
+    if (trade.b.username.toLowerCase() !== account.username.toLowerCase()) {
+      res.status(403).json({ error: 'Only the invited player can respond.' });
+      return;
+    }
+
+    if (!accept) {
+      trade.status = 'cancelled';
+      activeTrades.delete(tradeId);
+      sendDirectEventToUser(trade.a.username.toLowerCase(), 'trade_closed', {
+        tradeId,
+        completed: false,
+        reason: `${account.username} declined your trade request.`,
+      });
+      res.json({ ok: true, accepted: false });
+      return;
+    }
+
+    trade.status = 'open';
+    trade.updatedAt = Date.now();
+    sendDirectEventToUser(trade.a.username.toLowerCase(), 'trade_state', { trade });
+    sendDirectEventToUser(trade.b.username.toLowerCase(), 'trade_state', { trade });
+    res.json({ ok: true, accepted: true, trade });
+  });
+
+  app.post('/api/trade/update', (req, res) => {
+    const account = getAuthAccount(req);
+    if (!account) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const tradeId = typeof req.body?.tradeId === 'string' ? req.body.tradeId : '';
+    const trade = activeTrades.get(tradeId);
+    if (!trade || trade.status !== 'open') {
+      res.status(404).json({ error: 'Active trade session not found.' });
+      return;
+    }
+    const lower = account.username.toLowerCase();
+    const side =
+      trade.a.username.toLowerCase() === lower
+        ? trade.a
+        : trade.b.username.toLowerCase() === lower
+        ? trade.b
+        : null;
+    if (!side) {
+      res.status(403).json({ error: 'You are not part of this trade.' });
+      return;
+    }
+
+    const rawItems =
+      req.body?.items && typeof req.body.items === 'object'
+        ? (req.body.items as Record<string, unknown>)
+        : {};
+    const nextItems: Record<string, number> = {};
+    for (const [itemId, rawQty] of Object.entries(rawItems)) {
+      if (itemId === 'fist' || itemId === 'wrench') continue;
+      const qty = Math.floor(Number(rawQty));
+      if (!Number.isFinite(qty) || qty <= 0) continue;
+      const owned = Math.max(0, Math.floor(account.profile.inventory[itemId] || 0));
+      if (qty > owned) {
+        res.status(400).json({ error: `You only own ${owned}x ${itemId}.` });
+        return;
+      }
+      nextItems[itemId] = qty;
+    }
+    if (Object.keys(nextItems).length > 8) {
+      res.status(400).json({ error: 'Maximum 8 distinct item slots per trade.' });
+      return;
+    }
+
+    const requestedGems = Math.max(0, Math.floor(Number(req.body?.gems) || 0));
+    if (requestedGems > Math.max(0, Math.floor(account.profile.gems || 0))) {
+      res.status(400).json({ error: 'Not enough Gems for that trade offer.' });
+      return;
+    }
+
+    side.items = nextItems;
+    side.gems = requestedGems;
+    // Any offer change resets both confirmations for anti-scam protection
+    trade.a.confirmed = false;
+    trade.b.confirmed = false;
+    trade.updatedAt = Date.now();
+
+    sendDirectEventToUser(trade.a.username.toLowerCase(), 'trade_state', { trade });
+    sendDirectEventToUser(trade.b.username.toLowerCase(), 'trade_state', { trade });
+    res.json({ ok: true, trade });
+  });
+
+  app.post('/api/trade/confirm', async (req, res) => {
+    const account = getAuthAccount(req);
+    if (!account) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const tradeId = typeof req.body?.tradeId === 'string' ? req.body.tradeId : '';
+    const trade = activeTrades.get(tradeId);
+    if (!trade || trade.status !== 'open') {
+      res.status(404).json({ error: 'Active trade session not found.' });
+      return;
+    }
+    const lower = account.username.toLowerCase();
+    const side =
+      trade.a.username.toLowerCase() === lower
+        ? trade.a
+        : trade.b.username.toLowerCase() === lower
+        ? trade.b
+        : null;
+    if (!side) {
+      res.status(403).json({ error: 'You are not part of this trade.' });
+      return;
+    }
+
+    side.confirmed = true;
+    trade.updatedAt = Date.now();
+
+    if (!(trade.a.confirmed && trade.b.confirmed)) {
+      sendDirectEventToUser(trade.a.username.toLowerCase(), 'trade_state', { trade });
+      sendDirectEventToUser(trade.b.username.toLowerCase(), 'trade_state', { trade });
+      res.json({ ok: true, completed: false, trade });
+      return;
+    }
+
+    const accA = store.accounts[trade.a.username.toLowerCase()];
+    const accB = store.accounts[trade.b.username.toLowerCase()];
+    if (!accA || !accB) {
+      activeTrades.delete(tradeId);
+      res.status(400).json({ error: 'One of the trading accounts is unavailable.' });
+      return;
+    }
+
+    // Re-validate full balances atomically before transferring
+    if ((accA.profile.gems || 0) < trade.a.gems || (accB.profile.gems || 0) < trade.b.gems) {
+      trade.a.confirmed = false;
+      trade.b.confirmed = false;
+      sendDirectEventToUser(trade.a.username.toLowerCase(), 'trade_state', { trade });
+      sendDirectEventToUser(trade.b.username.toLowerCase(), 'trade_state', { trade });
+      res.status(400).json({ error: 'Gem balance changed before confirm; please re-confirm.' });
+      return;
+    }
+    for (const [itemId, qty] of Object.entries(trade.a.items)) {
+      if ((accA.profile.inventory[itemId] || 0) < qty) {
+        trade.a.confirmed = false;
+        trade.b.confirmed = false;
+        res.status(400).json({ error: `${accA.username} no longer holds ${qty}x ${itemId}.` });
+        return;
+      }
+    }
+    for (const [itemId, qty] of Object.entries(trade.b.items)) {
+      if ((accB.profile.inventory[itemId] || 0) < qty) {
+        trade.a.confirmed = false;
+        trade.b.confirmed = false;
+        res.status(400).json({ error: `${accB.username} no longer holds ${qty}x ${itemId}.` });
+        return;
+      }
+    }
+
+    // Execute atomic swap
+    accA.profile.gems = accA.profile.gems - trade.a.gems + trade.b.gems;
+    accB.profile.gems = accB.profile.gems - trade.b.gems + trade.a.gems;
+
+    for (const [itemId, qty] of Object.entries(trade.a.items)) {
+      accA.profile.inventory[itemId] = Math.max(0, (accA.profile.inventory[itemId] || 0) - qty);
+      if (accA.profile.inventory[itemId] === 0) delete accA.profile.inventory[itemId];
+      accB.profile.inventory[itemId] = (accB.profile.inventory[itemId] || 0) + qty;
+    }
+    for (const [itemId, qty] of Object.entries(trade.b.items)) {
+      accB.profile.inventory[itemId] = Math.max(0, (accB.profile.inventory[itemId] || 0) - qty);
+      if (accB.profile.inventory[itemId] === 0) delete accB.profile.inventory[itemId];
+      accA.profile.inventory[itemId] = (accA.profile.inventory[itemId] || 0) + qty;
+    }
+
+    trade.status = 'completed';
+    activeTrades.delete(tradeId);
+    await saveStore();
+
+    const profileA = withClanFields(accA.profile);
+    const profileB = withClanFields(accB.profile);
+    sendDirectEventToUser(accA.username.toLowerCase(), 'profile_sync', {
+      player: profileA,
+      notice: `Trade with ${accB.username} completed!`,
+    });
+    sendDirectEventToUser(accB.username.toLowerCase(), 'profile_sync', {
+      player: profileB,
+      notice: `Trade with ${accA.username} completed!`,
+    });
+    sendDirectEventToUser(accA.username.toLowerCase(), 'trade_closed', {
+      tradeId,
+      completed: true,
+      reason: `Trade with ${accB.username} completed!`,
+    });
+    sendDirectEventToUser(accB.username.toLowerCase(), 'trade_closed', {
+      tradeId,
+      completed: true,
+      reason: `Trade with ${accA.username} completed!`,
+    });
+
+    res.json({
+      ok: true,
+      completed: true,
+      player: lower === accA.username.toLowerCase() ? profileA : profileB,
+    });
+  });
+
+  app.post('/api/trade/cancel', (req, res) => {
+    const account = getAuthAccount(req);
+    const actorName = account?.username || '';
+    const tradeId = typeof req.body?.tradeId === 'string' ? req.body.tradeId : '';
+    const trade = activeTrades.get(tradeId);
+    if (!trade) {
+      res.json({ ok: true });
+      return;
+    }
+    const lower = actorName.toLowerCase();
+    if (trade.a.username.toLowerCase() !== lower && trade.b.username.toLowerCase() !== lower) {
+      res.status(403).json({ error: 'Not part of this trade.' });
+      return;
+    }
+    trade.status = 'cancelled';
+    activeTrades.delete(tradeId);
+    sendDirectEventToUser(trade.a.username.toLowerCase(), 'trade_closed', {
+      tradeId,
+      completed: false,
+      reason: `${actorName} cancelled the trade.`,
+    });
+    sendDirectEventToUser(trade.b.username.toLowerCase(), 'trade_closed', {
+      tradeId,
+      completed: false,
+      reason: `${actorName} cancelled the trade.`,
+    });
+    res.json({ ok: true });
+  });
+
+  // Player Report Submission
+  app.post('/api/report', async (req, res) => {
+    const actor = resolveEffectiveActor(req, req.body?.reporterUsername);
+    const targetRaw = typeof req.body?.targetUsername === 'string' ? req.body.targetUsername.trim().slice(0, 24) : '';
+    const worldRaw = typeof req.body?.worldName === 'string' ? req.body.worldName : 'START';
+    const worldClean = worldRaw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
+    const reason =
+      typeof req.body?.reason === 'string' && req.body.reason.trim()
+        ? req.body.reason.trim().slice(0, 60)
+        : 'Rule violation';
+    const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 160) : '';
+
+    if (!targetRaw) {
+      res.status(400).json({ error: 'Specify the player to report.' });
+      return;
+    }
+    if (targetRaw.toLowerCase() === actor.username.toLowerCase()) {
+      res.status(400).json({ error: 'You cannot report yourself.' });
+      return;
+    }
+
+    if (!store.reports) store.reports = [];
+    const now = Date.now();
+    const recentDup = store.reports.find(
+      (r) =>
+        r.reporter.toLowerCase() === actor.username.toLowerCase() &&
+        r.target.toLowerCase() === targetRaw.toLowerCase() &&
+        now - r.timestamp < 120000,
+    );
+    if (recentDup) {
+      res.status(429).json({ error: `You already reported ${targetRaw} recently.` });
+      return;
+    }
+
+    const record: PlayerReportRecord = {
+      id: `rep_${now}_${crypto.randomBytes(3).toString('hex')}`,
+      reporter: actor.username,
+      target: targetRaw,
+      world: worldClean,
+      reason,
+      note: note || undefined,
+      timestamp: now,
+    };
+    store.reports.push(record);
+    if (store.reports.length > 200) {
+      store.reports.splice(0, store.reports.length - 200);
+    }
+    await saveStore();
+
+    // Notify online Studio Mods immediately
+    for (const modName of STUDIO_GEM_BONUS_ACCOUNTS) {
+      sendDirectEventToUser(modName, 'chat', {
+        message: {
+          id: `rep_alert_${now}_${modName}`,
+          sender: 'Report Alert',
+          text: `${actor.username} reported ${targetRaw} in ${worldClean} (${reason}${note ? `: ${note}` : ''}).`,
+          kind: 'system',
+          timestamp: now,
+        },
+      });
+    }
+
+    res.status(201).json({ ok: true, reportId: record.id });
   });
 
   app.post('/api/worlds/:name/vending/configure', async (req, res) => {
@@ -2290,28 +3560,28 @@ async function startServer() {
     const lockLabel = currency === 'titanium_lock' ? 'Titanium Lock' : 'World Lock';
     const unitPrice = Math.max(1, Math.floor(vend.priceLocks ?? 1));
     const totalCost = unitPrice * qty;
+    const isSelfBuy = vend.owner.toLowerCase() === buyerName.toLowerCase();
 
     if (authAcc) {
-      const buyerLocks = authAcc.profile.inventory[currency] || 0;
-      if (buyerLocks < totalCost) {
-        res.status(400).json({
-          error: `Need ${totalCost} ${lockLabel}${totalCost === 1 ? '' : 's'}!`,
-        });
-        return;
+      if (!isSelfBuy) {
+        const buyerLocks = authAcc.profile.inventory[currency] || 0;
+        if (buyerLocks < totalCost) {
+          res.status(400).json({
+            error: `Need ${totalCost} ${lockLabel}${totalCost === 1 ? '' : 's'}!`,
+          });
+          return;
+        }
+        authAcc.profile.inventory[currency] = buyerLocks - totalCost;
       }
-      authAcc.profile.inventory[currency] = buyerLocks - totalCost;
       authAcc.profile.inventory[vend.itemId] = (authAcc.profile.inventory[vend.itemId] || 0) + qty;
     }
 
-    if (vend.owner.toLowerCase() !== buyerName.toLowerCase()) {
+    if (!isSelfBuy) {
       if (currency === 'titanium_lock') {
         vend.earnedTitaniumLocks = (vend.earnedTitaniumLocks || 0) + totalCost;
       } else {
         vend.earnedWorldLocks = (vend.earnedWorldLocks || 0) + totalCost;
       }
-    } else if (authAcc) {
-      // Owner buying from own machine keeps their locks intact
-      authAcc.profile.inventory[currency] = (authAcc.profile.inventory[currency] || 0) + totalCost;
     }
 
     vend.stock -= qty;
@@ -2324,8 +3594,8 @@ async function startServer() {
       itemId: vend.itemId,
       qty,
       currency,
-      totalCost,
-      player: authAcc?.profile,
+      totalCost: isSelfBuy ? 0 : totalCost,
+      player: authAcc ? withClanFields(authAcc.profile) : undefined,
     });
   });
 
@@ -2370,10 +3640,13 @@ async function startServer() {
   app.post('/api/worlds/:name/mutate', async (req, res) => {
     const raw = req.params.name || 'START';
     const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
+    const actor = resolveEffectiveActor(req, req.body?.username);
+    if (store.bannedWorlds?.[clean] && !actor.isMod) {
+      res.status(403).json({ error: `World "${clean}" is banned (Mods only).`, worldBanned: true });
+      return;
+    }
     const existing = store.worlds[clean] || createInitialWorld(clean);
     store.worlds[clean] = existing;
-
-    const actor = resolveEffectiveActor(req, req.body?.username);
     const senderClientId = typeof req.body?.clientId === 'string' ? req.body.clientId.slice(0, 64) : undefined;
     const action = typeof req.body?.action === 'string' ? req.body.action : '';
     const tx = Number(req.body?.tx);
@@ -2620,12 +3893,15 @@ async function startServer() {
   app.put('/api/worlds/:name', async (req, res) => {
     const raw = req.params.name || 'START';
     const clean = raw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18) || 'START';
-    const existing = store.worlds[clean] || createInitialWorld(clean);
     const body = req.body;
+    const actor = resolveEffectiveActor(req, body?.username);
+    if (store.bannedWorlds?.[clean] && !actor.isMod) {
+      res.status(403).json({ error: `World "${clean}" is banned (Mods only).`, worldBanned: true });
+      return;
+    }
+    const existing = store.worlds[clean] || createInitialWorld(clean);
     const senderClientId = typeof body?.clientId === 'string' ? body.clientId : undefined;
     const settingsOnly = Boolean(body?.settingsOnly);
-
-    const actor = resolveEffectiveActor(req, body?.username);
     const authLower = actor.canClaimRegisteredName ? actor.username.toLowerCase() : '';
     const hasInvisibleOwner = Boolean(existing.invisibleLock || INVISIBLE_OWNED_WORLDS[clean]);
     const isWorldPrivileged =
@@ -2978,8 +4254,8 @@ async function startServer() {
       const oldWorld = currentSub.worldName;
       const cid = currentSub.clientId;
       worldWsClients.get(oldWorld)?.delete(currentSub);
-      if (cid && !hasActiveTransport(oldWorld, cid) && worldPlayers.get(oldWorld)?.delete(cid)) {
-        broadcastWorldEvent(oldWorld, 'players', { players: pruneAndGetPlayers(oldWorld) });
+      if (cid && !hasActiveTransport(oldWorld, cid)) {
+        scheduleDisconnectCheck(oldWorld, cid, 2200);
       }
       currentSub = null;
     };
@@ -3003,12 +4279,40 @@ async function startServer() {
       const msgType = msg.type;
 
       if (msgType === 'ping') {
+        let currentPlayers: LivePlayer[] | undefined;
         if (currentSub) {
           currentSub.isAlive = true;
-          const p = worldPlayers.get(currentSub.worldName)?.get(currentSub.clientId);
-          if (p) p.lastSeen = Date.now();
+          cancelDisconnectCheck(currentSub.worldName, currentSub.clientId);
+          const wName = currentSub.worldName;
+          if (!worldPlayers.has(wName)) {
+            worldPlayers.set(wName, new Map());
+          }
+          const pMap = worldPlayers.get(wName)!;
+          let p = pMap.get(currentSub.clientId);
+          if (!p) {
+            const liveClan = getPlayerClan(currentSub.username);
+            const skin = store.accounts[currentSub.username.toLowerCase()]?.profile?.skinColor;
+            p = {
+              id: currentSub.clientId,
+              username: currentSub.username,
+              clanTag: liveClan ? liveClan.tag : null,
+              ...(skin ? { skinColor: skin } : {}),
+              x: (store.worlds[wName]?.spawnX ?? 8) * 36,
+              y: ((store.worlds[wName]?.spawnY ?? 19) * 36),
+              facing: 1,
+              punching: false,
+              wearables: { hat: null, wings: null, tool: null },
+              lastSeen: Date.now(),
+            };
+            pMap.set(currentSub.clientId, p);
+            currentPlayers = pruneAndGetPlayers(wName);
+            broadcastWorldEvent(wName, 'players', { players: currentPlayers }, currentSub.clientId);
+          } else {
+            p.lastSeen = Date.now();
+            currentPlayers = pruneAndGetPlayers(wName);
+          }
         }
-        sendWsPayload(ws, 'pong', { ts: Date.now() });
+        sendWsPayload(ws, 'pong', { ts: Date.now(), ...(currentPlayers ? { players: currentPlayers } : {}) });
         return;
       }
 
@@ -3024,6 +4328,17 @@ async function startServer() {
         const reqUsername = typeof msg.username === 'string' ? msg.username.trim().slice(0, 24) : 'Player';
         const username = account?.username || reqUsername || 'Player';
 
+        const worldBan = store.bannedWorlds?.[cleanWorld];
+        if (worldBan && !isModAccount(account)) {
+          sendWsPayload(ws, 'force_kick', {
+            kind: 'world_ban',
+            world: cleanWorld,
+            by: worldBan.bannedBy,
+            reason: worldBan.reason,
+          });
+          ws.close();
+          return;
+        }
         const ban = store.bannedUsers?.[username.toLowerCase()];
         if (ban) {
           sendWsPayload(ws, 'force_kick', {
@@ -3039,6 +4354,7 @@ async function startServer() {
           detachCurrent();
         }
 
+        cancelDisconnectCheck(cleanWorld, clientId);
         removeClientFromOtherWorlds(clientId, cleanWorld);
 
         if (!worldWsClients.has(cleanWorld)) {
@@ -3116,11 +4432,13 @@ async function startServer() {
       if (msgType === 'presence' && currentSub) {
         currentSub.isAlive = true;
         const wName = currentSub.worldName;
+        cancelDisconnectCheck(wName, currentSub.clientId);
         if (!worldPlayers.has(wName)) {
           worldPlayers.set(wName, new Map());
         }
         const pMap = worldPlayers.get(wName)!;
         const prev = pMap.get(currentSub.clientId);
+        const wasMissing = !prev;
         const liveClan = getPlayerClan(currentSub.username);
         const skin =
           sanitizeSkinColor(msg.skinColor) ||
@@ -3147,7 +4465,13 @@ async function startServer() {
           lastSeen: Date.now(),
         };
         pMap.set(currentSub.clientId, liveEntry);
-        broadcastWorldEvent(wName, 'player_state', { player: liveEntry }, currentSub.clientId);
+        if (wasMissing) {
+          const allPlayers = pruneAndGetPlayers(wName);
+          sendWsPayload(ws, 'players', { players: allPlayers });
+          broadcastWorldEvent(wName, 'players', { players: allPlayers }, currentSub.clientId);
+        } else {
+          broadcastWorldEvent(wName, 'player_state', { player: liveEntry }, currentSub.clientId);
+        }
       }
     });
 
@@ -3165,8 +4489,8 @@ async function startServer() {
           } catch {
             // ignore
           }
-          if (!hasActiveTransport(wName, sub.clientId) && worldPlayers.get(wName)?.delete(sub.clientId)) {
-            broadcastWorldEvent(wName, 'players', { players: pruneAndGetPlayers(wName) });
+          if (!hasActiveTransport(wName, sub.clientId)) {
+            scheduleDisconnectCheck(wName, sub.clientId, 2200);
           }
           continue;
         }
@@ -3175,6 +4499,9 @@ async function startServer() {
           sub.ws.ping();
         } catch {
           subs.delete(sub);
+          if (!hasActiveTransport(wName, sub.clientId)) {
+            scheduleDisconnectCheck(wName, sub.clientId, 2200);
+          }
         }
       }
     }
