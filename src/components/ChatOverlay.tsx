@@ -121,9 +121,15 @@ export const ChatOverlay: React.FC<ChatOverlayProps> = ({
             const modSender = isCreatorMod(m.sender);
             const modTarget = isCreatorMod(m.target);
             if (m.kind === 'system') {
+              const isServerError = m.sender === 'Server';
               const parts = m.text.split(/\b(Bitdawn|Mailbox)\b/gi);
               return (
-                <div key={m.id} className="text-[#f3e6b3] pixel-shadow break-words">
+                <div
+                  key={m.id}
+                  className={`${
+                    isServerError ? 'text-rose-300 font-semibold' : 'text-[#f3e6b3]'
+                  } pixel-shadow break-words`}
+                >
                   {parts.map((part, idx) =>
                     isCreatorMod(part) ? (
                       <span key={idx} className="font-bold rainbow-name">

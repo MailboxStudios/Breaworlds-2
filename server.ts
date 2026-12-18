@@ -1,5 +1,5 @@
 import dotenv from 'dotenv';
-dotenv.config({ override: true });
+dotenv.config();
 import express from 'express';
 import http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -16,9 +16,9 @@ import {
   getNextLoginDayNumber,
   getUtcDateKey,
   normalizePlayerDailyState,
-  PlayerDailyState,
-  QuestTaskKind,
-} from './src/game/quests';
+  type PlayerDailyState,
+  type QuestTaskKind,
+} from './src/game/quests.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -2817,47 +2817,11 @@ async function startServer() {
       res.status(400).json({ error: 'Specify a player name.' });
       return;
     }
-    const requesterAcc = getAuthAccount(req);
-    const requesterIsMod = isModAccount(requesterAcc);
-    const targetLower = targetRaw.toLowerCase();
-    const targetCleanWorld = targetRaw.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 18);
-
-    const ownedWorlds = Object.values(store.worlds).filter((w) => {
-      if (!w.owner || w.owner.toLowerCase() !== targetLower) return false;
-      if (store.bannedWorlds?.[w.name] && !requesterIsMod) return false;
-      if (w.invisibleLock && !requesterIsMod && targetLower !== requesterAcc?.username.toLowerCase()) {
-        // Keep starter invisible worlds named cleanly like BITDAWN / MAILBOX discoverable if exact name matches
-        return w.name === targetCleanWorld;
-      }
-      return true;
+    res.status(403).json({
+      ok: false,
+      error: "You cannot visit other player's main worlds until in our next update.",
+      fallbackWorld: 'TRADE',
     });
-
-    const exactOwned = ownedWorlds.find((w) => w.name === targetCleanWorld);
-    if (exactOwned) {
-      res.json({ ok: true, mainWorld: exactOwned.name, owned: true });
-      return;
-    }
-    if (ownedWorlds.length > 0) {
-      const sorted = [...ownedWorlds].sort((a, b) =>
-        b.updatedAt.localeCompare(a.updatedAt),
-      );
-      res.json({ ok: true, mainWorld: sorted[0].name, owned: true });
-      return;
-    }
-
-    // Fallback to player's namesake world if unbanned & valid
-    if (targetCleanWorld) {
-      if (store.bannedWorlds?.[targetCleanWorld] && !requesterIsMod) {
-        res.status(403).json({
-          error: `${targetRaw}'s main world (${targetCleanWorld}) is banned by Staff.`,
-        });
-        return;
-      }
-      res.json({ ok: true, mainWorld: targetCleanWorld, owned: Boolean(store.worlds[targetCleanWorld]) });
-      return;
-    }
-
-    res.json({ ok: true, mainWorld: 'START', owned: false });
   });
 
   // Persistent Friend List & Live Friend Requests
@@ -4527,7 +4491,6 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Breaworlds 2 server listening on http://0.0.0.0:${PORT}`);
-    void ensureWindowsExe();
   });
 
   const flushAndExit = () => {

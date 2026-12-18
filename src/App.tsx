@@ -907,9 +907,12 @@ export default function App() {
       if (eventName === 'chat_history') {
         if (Array.isArray(parsed.messages)) {
           setChatMessages((prev) => {
-            const clanOnly = prev.filter((m) => m.kind === 'clan');
+            const now = Date.now();
+            const kept = prev.filter(
+              (m) => m.kind === 'clan' || (m.sender === 'Server' && now - m.timestamp < 30000),
+            );
             const byId = new Map<string, ChatMessage>();
-            for (const m of [...clanOnly, ...(parsed.messages as ChatMessage[])]) {
+            for (const m of [...kept, ...(parsed.messages as ChatMessage[])]) {
               byId.set(m.id, m);
             }
             return Array.from(byId.values())
@@ -2833,6 +2836,9 @@ export default function App() {
 
   const handleWarpMainWorld = useCallback(
     async (targetUsername: string) => {
+      const defaultMsg = "You cannot visit other player's main worlds until in our next update.";
+      let serverMsg = defaultMsg;
+      let fallbackWorld = 'TRADE';
       try {
         const headers: Record<string, string> = {};
         if (authToken && !authToken.startsWith('local_')) {
@@ -2843,19 +2849,33 @@ export default function App() {
           { headers, cache: 'no-store' },
         );
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          showToast(data.error || `Could not warp to ${targetUsername}'s main world.`, 'warn');
-          return;
+        if (typeof data?.error === 'string' && data.error.trim()) {
+          serverMsg = data.error.trim();
         }
-        const dest = typeof data.mainWorld === 'string' && data.mainWorld ? data.mainWorld : 'START';
-        if (dest === world?.name) {
-          showToast(`You are already in ${targetUsername}'s main world (${dest}).`, 'info');
-          return;
+        if (typeof data?.fallbackWorld === 'string' && data.fallbackWorld.trim()) {
+          fallbackWorld = data.fallbackWorld.trim();
         }
-        showToast(`Warping to ${targetUsername}'s main world (${dest})...`, 'info');
-        await enterWorld(dest);
       } catch {
-        showToast(`Could not find ${targetUsername}'s main world right now.`, 'warn');
+        // Use exact fallback server error & TRADE destination if unreachable
+      }
+
+      // First show the server error message in chat text & toast
+      setChatMessages((prev) => [
+        ...prev.slice(-60),
+        {
+          id: `srv_err_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          sender: 'Server',
+          text: serverMsg,
+          kind: 'system',
+          timestamp: Date.now(),
+        },
+      ]);
+      showToast(serverMsg, 'warn');
+
+      // Then warp to TRADE after a brief moment so the player sees the chat error first
+      if (world?.name !== fallbackWorld) {
+        await new Promise((resolve) => window.setTimeout(resolve, 900));
+        await enterWorld(fallbackWorld);
       }
     },
     [authToken, enterWorld, showToast, world?.name],
