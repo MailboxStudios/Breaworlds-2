@@ -377,6 +377,7 @@ export default function App() {
       const res = await fetch(apiUrl(`/api/worlds/${encodeURIComponent(pending.name)}`), {
         method: 'PUT',
         headers,
+        keepalive: true,
         body: JSON.stringify({
           clientId: clientIdRef.current,
           username: playerSnapshotRef.current.username,
@@ -431,6 +432,7 @@ export default function App() {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
         },
+        keepalive: true,
         body: JSON.stringify({
           gems: pending.gems,
           inventory: pending.inventory,
@@ -519,8 +521,12 @@ export default function App() {
   }, [loadClansData]);
 
   const handleUpdateProfile = useCallback(
-    (updater: (prev: PlayerProfile) => PlayerProfile, skipServerSync = false) => {
-      if (skipServerSync) {
+    (
+      updater: (prev: PlayerProfile) => PlayerProfile,
+      skipServerSync = false,
+      clearPendingSync = skipServerSync,
+    ) => {
+      if (clearPendingSync) {
         if (profileSyncTimerRef.current) {
           window.clearTimeout(profileSyncTimerRef.current);
           profileSyncTimerRef.current = null;
@@ -547,6 +553,7 @@ export default function App() {
           profileSyncTimerRef.current = window.setTimeout(() => {
             const toSync = pendingProfileSyncRef.current;
             pendingProfileSyncRef.current = null;
+            profileSyncTimerRef.current = null;
             if (!toSync) return;
             fetch(apiUrl('/api/player/sync'), {
               method: 'POST',
@@ -554,6 +561,7 @@ export default function App() {
                 'Content-Type': 'application/json',
                 Authorization: `Bearer ${authToken}`,
               },
+              keepalive: true,
               body: JSON.stringify({
                 gems: toSync.gems,
                 inventory: toSync.inventory,
@@ -562,7 +570,7 @@ export default function App() {
                 discoveredSplices: toSync.discoveredSplices,
               }),
             }).catch(() => {});
-          }, 150);
+          }, 120);
         }
         return next;
       });
@@ -589,14 +597,25 @@ export default function App() {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
         },
+        keepalive: true,
         body: JSON.stringify({ deltas, worldVisited }),
       });
       const data = await res.json().catch(() => null);
       if (res.ok && data?.daily) {
-        handleUpdateProfile((prev) => ({ ...prev, daily: data.daily }), true);
+        // Keep clearPendingSync=false so pending inventory/gem syncs are never cancelled
+        handleUpdateProfile((prev) => ({ ...prev, daily: data.daily }), true, false);
       }
     } catch {
-      // keep local daily state smoothly
+      // Restore unsent deltas so transient network hiccups never drop quest progress
+      for (const [k, v] of Object.entries(deltas)) {
+        if (typeof v === 'number' && v > 0) {
+          const key = k as QuestTaskKind;
+          pendingQuestDeltasRef.current[key] = (pendingQuestDeltasRef.current[key] || 0) + v;
+        }
+      }
+      if (worldVisited && !pendingQuestWorldRef.current) {
+        pendingQuestWorldRef.current = worldVisited;
+      }
     }
   }, [authToken, handleUpdateProfile, offlineSandbox]);
 
@@ -619,7 +638,7 @@ export default function App() {
           }
         }
         return { ...prev, daily };
-      }, true);
+      }, true, false);
 
       if (authToken && !authToken.startsWith('local_') && !offlineSandbox) {
         if (inc > 0 && kind !== 'visit_worlds') {
@@ -631,7 +650,7 @@ export default function App() {
         if (questSyncTimerRef.current) window.clearTimeout(questSyncTimerRef.current);
         questSyncTimerRef.current = window.setTimeout(() => {
           void flushQuestProgress();
-        }, 420);
+        }, 350);
       }
     },
     [authToken, flushQuestProgress, handleUpdateProfile, offlineSandbox],
@@ -639,7 +658,7 @@ export default function App() {
 
   const enterWorld = useCallback(
     async (worldName: string, forceLocal = false) => {
-      await flushWorldSave();
+      await Promise.all([flushWorldSave(), flushProfileSync(), flushQuestProgress()]);
       const onlineCheck = typeof navigator === 'undefined' || navigator.onLine;
       if (onlineCheck && !forceLocal) {
         try {
@@ -725,7 +744,7 @@ export default function App() {
       showToast(`Entered ${localWorld.name} (Syncing Multiplayer...)`, 'info');
       recordQuestEvent('visit_worlds', 1, localWorld.name);
     },
-    [authToken, flushWorldSave, loadClansData, loadWorldList, recordQuestEvent, showToast],
+    [authToken, flushProfileSync, flushQuestProgress, flushWorldSave, loadClansData, loadWorldList, recordQuestEvent, showToast],
   );
 
   const handleStartFromPortal = useCallback(
@@ -1450,12 +1469,28 @@ export default function App() {
       }
     };
 
+    const flushAllOnHide = () => {
+      void flushWorldSave();
+      void flushProfileSync();
+      void flushQuestProgress();
+    };
+
+    const onVisibilityWithFlush = () => {
+      if (document.visibilityState === 'hidden') {
+        flushAllOnHide();
+      } else {
+        onVisibilityOrFocus();
+      }
+    };
+
     const sendLeaveBeacon = () => {
+      flushAllOnHide();
       const leaveUrl = apiUrl(`/api/worlds/${encodeURIComponent(worldName)}/leave`);
       const payload = JSON.stringify({ clientId: clientIdRef.current });
       try {
         if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
-          navigator.sendBeacon(leaveUrl, payload);
+          const blob = new Blob([payload], { type: 'application/json' });
+          navigator.sendBeacon(leaveUrl, blob);
           return;
         }
       } catch {
@@ -1485,13 +1520,13 @@ export default function App() {
     }, 1100);
 
     window.addEventListener('focus', onVisibilityOrFocus);
-    document.addEventListener('visibilitychange', onVisibilityOrFocus);
+    document.addEventListener('visibilitychange', onVisibilityWithFlush);
     window.addEventListener('pagehide', sendLeaveBeacon);
 
     return () => {
       disposed = true;
       window.removeEventListener('focus', onVisibilityOrFocus);
-      document.removeEventListener('visibilitychange', onVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', onVisibilityWithFlush);
       window.removeEventListener('pagehide', sendLeaveBeacon);
       if (wsPingTimer) window.clearInterval(wsPingTimer);
       if (wsRetryTimer) window.clearTimeout(wsRetryTimer);
@@ -1589,6 +1624,7 @@ export default function App() {
         fetch(apiUrl(`/api/worlds/${encodeURIComponent(mutated.name)}/mutate`), {
           method: 'POST',
           headers,
+          keepalive: true,
           body: JSON.stringify({
             clientId: clientIdRef.current,
             username: playerSnapshotRef.current.username,
@@ -1620,12 +1656,14 @@ export default function App() {
       pendingWorldSaveRef.current = mutated;
       if (worldSaveTimerRef.current) window.clearTimeout(worldSaveTimerRef.current);
       worldSaveTimerRef.current = window.setTimeout(() => {
+        worldSaveTimerRef.current = null;
         const toSave = pendingWorldSaveRef.current;
         pendingWorldSaveRef.current = null;
         if (!toSave) return;
         fetch(apiUrl(`/api/worlds/${encodeURIComponent(toSave.name)}`), {
           method: 'PUT',
           headers,
+          keepalive: true,
           body: JSON.stringify({
             clientId: clientIdRef.current,
             username: playerSnapshotRef.current.username,

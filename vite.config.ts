@@ -19,13 +19,13 @@ export default defineConfig(() => {
         includeAssets: [
           'favicon.ico',
           'apple-touch-icon.png',
-          'assets/aistudio/unnamed_f44f6188.png',
+          'assets/aistudio/Breaworlds_2_Logo_f44f6188.png',
           'assets/aistudio/Breaworlds_Mini_Game_Theme_364215a9.mp3',
         ],
         manifest: {
           id: manifestScope,
           name: 'Breaworlds 2',
-          short_name: 'Breaworlds2',
+          short_name: 'Breaworlds 2',
           description: 'Second Edition of Breaworlds — 2D sandbox world-building game by Bitdawn Studios for PC and Android.',
           theme_color: '#141926',
           background_color: '#141926',

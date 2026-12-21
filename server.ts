@@ -126,6 +126,13 @@ const INVISIBLE_OWNED_WORLDS: Record<string, 'Mailbox' | 'Bitdawn'> = {
   SANDBOX: 'Bitdawn',
 };
 
+const DEFAULT_BANNED_WORLDS: Record<string, { reason: string; bannedBy: string }> = {
+  TEST: {
+    reason: 'Mods only',
+    bannedBy: 'Bitdawn',
+  },
+};
+
 function getStudioPasswordFromEnv(key: string): string | null {
   if (key === 'mailbox') {
     const val = process.env.MAILBOX_PASSWORD?.trim();
@@ -445,33 +452,48 @@ let store: StoreData = {
   reports: [],
 };
 
+const STORE_TMP_PATH = `${STORE_PATH}.tmp`;
+const STORE_BAK_PATH = `${STORE_PATH}.bak`;
+
+function parseStoreJson(raw: string): StoreData {
+  const parsed = JSON.parse(raw) as StoreData;
+  return {
+    accounts: parsed.accounts || {},
+    sessions: parsed.sessions || {},
+    worlds: parsed.worlds || {},
+    clans: parsed.clans || {},
+    bannedUsers: parsed.bannedUsers || {},
+    bannedWorlds: parsed.bannedWorlds || {},
+    mutedUsers: parsed.mutedUsers || {},
+    reports: Array.isArray(parsed.reports) ? parsed.reports : [],
+  };
+}
+
 async function loadStore(): Promise<void> {
+  await fs.mkdir(DATA_DIR, { recursive: true });
+  let loaded: StoreData | null = null;
   try {
-    await fs.mkdir(DATA_DIR, { recursive: true });
     const raw = await fs.readFile(STORE_PATH, 'utf8');
-    const parsed = JSON.parse(raw) as StoreData;
-    store = {
-      accounts: parsed.accounts || {},
-      sessions: parsed.sessions || {},
-      worlds: parsed.worlds || {},
-      clans: parsed.clans || {},
-      bannedUsers: parsed.bannedUsers || {},
-      bannedWorlds: parsed.bannedWorlds || {},
-      mutedUsers: parsed.mutedUsers || {},
-      reports: Array.isArray(parsed.reports) ? parsed.reports : [],
-    };
+    loaded = parseStoreJson(raw);
   } catch {
-    store = {
-      accounts: {},
-      sessions: {},
-      worlds: {},
-      clans: {},
-      bannedUsers: {},
-      bannedWorlds: {},
-      mutedUsers: {},
-      reports: [],
-    };
+    try {
+      const bakRaw = await fs.readFile(STORE_BAK_PATH, 'utf8');
+      loaded = parseStoreJson(bakRaw);
+      console.warn('Recovered Breaworlds 2 store from backup file.');
+    } catch {
+      loaded = null;
+    }
   }
+  store = loaded || {
+    accounts: {},
+    sessions: {},
+    worlds: {},
+    clans: {},
+    bannedUsers: {},
+    bannedWorlds: {},
+    mutedUsers: {},
+    reports: [],
+  };
 
   const starterNames = [
     'START',
@@ -503,6 +525,18 @@ async function loadStore(): Promise<void> {
         w.worldLockId = null;
         dirty = true;
       }
+    }
+  }
+  if (!store.bannedWorlds) store.bannedWorlds = {};
+  for (const [wName, banInfo] of Object.entries(DEFAULT_BANNED_WORLDS)) {
+    if (!store.bannedWorlds[wName]) {
+      store.bannedWorlds[wName] = {
+        worldName: wName,
+        reason: banInfo.reason,
+        bannedBy: banInfo.bannedBy,
+        bannedAt: Date.now(),
+      };
+      dirty = true;
     }
   }
   for (const key of STUDIO_GEM_BONUS_ACCOUNTS) {
@@ -548,20 +582,32 @@ async function loadStore(): Promise<void> {
 
 let saveQueue: Promise<void> = Promise.resolve();
 let saveDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let storeDirtySinceLastWrite = false;
 
 function saveStore(): Promise<void> {
   if (saveDebounceTimer) {
     clearTimeout(saveDebounceTimer);
     saveDebounceTimer = null;
   }
-  saveQueue = saveQueue.then(async () => {
-    await fs.mkdir(DATA_DIR, { recursive: true });
-    await fs.writeFile(STORE_PATH, JSON.stringify(store), 'utf8');
-  });
+  storeDirtySinceLastWrite = false;
+  saveQueue = saveQueue
+    .catch(() => {})
+    .then(async () => {
+      await fs.mkdir(DATA_DIR, { recursive: true });
+      const payload = JSON.stringify(store);
+      await fs.writeFile(STORE_TMP_PATH, payload, 'utf8');
+      try {
+        await fs.copyFile(STORE_PATH, STORE_BAK_PATH);
+      } catch {
+        // first write may not have an existing store file yet
+      }
+      await fs.rename(STORE_TMP_PATH, STORE_PATH);
+    });
   return saveQueue;
 }
 
-function scheduleSaveStore(delayMs = 120): void {
+function scheduleSaveStore(delayMs = 80): void {
+  storeDirtySinceLastWrite = true;
   if (saveDebounceTimer) {
     clearTimeout(saveDebounceTimer);
   }
@@ -905,13 +951,32 @@ async function startServer() {
       account.profile.gems = Math.floor(body.gems);
     }
     if (body?.inventory && typeof body.inventory === 'object') {
-      account.profile.inventory = body.inventory;
+      const cleanedInv: Record<string, number> = {};
+      for (const [k, v] of Object.entries(body.inventory as Record<string, unknown>)) {
+        if (typeof k !== 'string' || k.length === 0 || k.length > 48) continue;
+        const n = Number(v);
+        if (!Number.isFinite(n) || n <= 0) continue;
+        cleanedInv[k] = Math.min(99999, Math.floor(n));
+      }
+      if (!cleanedInv.fist) cleanedInv.fist = 1;
+      account.profile.inventory = cleanedInv;
     }
     if (body?.wearables && typeof body.wearables === 'object') {
-      account.profile.wearables = body.wearables;
+      const w = body.wearables as Record<string, unknown>;
+      account.profile.wearables = {
+        hat: typeof w.hat === 'string' && w.hat ? w.hat.slice(0, 48) : null,
+        wings: typeof w.wings === 'string' && w.wings ? w.wings.slice(0, 48) : null,
+        tool: typeof w.tool === 'string' && w.tool ? w.tool.slice(0, 48) : null,
+      };
     }
     if (Array.isArray(body?.discoveredSplices)) {
-      account.profile.discoveredSplices = body.discoveredSplices;
+      account.profile.discoveredSplices = Array.from(
+        new Set(
+          body.discoveredSplices
+            .filter((s: unknown): s is string => typeof s === 'string' && s.length > 0 && s.length <= 64)
+            .slice(0, 200),
+        ),
+      );
     }
     const nextSkin = sanitizeSkinColor(body?.skinColor);
     if (nextSkin) {
@@ -2427,6 +2492,12 @@ async function startServer() {
         res.status(400).json({ error: 'Usage: /unbanworld <WORLD_NAME>' });
         return;
       }
+      if (DEFAULT_BANNED_WORLDS[cleanTargetWorld]) {
+        res.status(403).json({
+          error: `World "${cleanTargetWorld}" is permanently banned (Mods Only).`,
+        });
+        return;
+      }
       if (!store.bannedWorlds[cleanTargetWorld]) {
         res.status(404).json({ error: `World "${cleanTargetWorld}" is not banned.` });
         return;
@@ -3755,7 +3826,7 @@ async function startServer() {
       }
 
       existing.tiles[idx] = 'air';
-      if (currentTile === 'world_lock' || currentTile === 'titanium_lock') {
+      if ((currentTile === 'world_lock' || currentTile === 'titanium_lock') && !existing.invisibleLock) {
         existing.owner = null;
         existing.worldLockPos = null;
         existing.worldLockId = null;
@@ -3968,6 +4039,18 @@ async function startServer() {
     if (Array.isArray(body?.smallLocks)) {
       existing.smallLocks = body.smallLocks;
     }
+    if (body?.signs && typeof body.signs === 'object') {
+      if (!existing.signs) existing.signs = {};
+      for (const [k, v] of Object.entries(body.signs as Record<string, unknown>)) {
+        const [kx, ky] = k.split(',').map(Number);
+        if (!Number.isInteger(kx) || !Number.isInteger(ky) || kx < 0 || ky < 0 || kx >= WORLD_WIDTH || ky >= WORLD_HEIGHT) {
+          continue;
+        }
+        if (existing.tiles[ky * WORLD_WIDTH + kx] === 'sign_block' && typeof v === 'string') {
+          existing.signs[k] = v.trim().slice(0, 120);
+        }
+      }
+    }
     if (
       body?.theme === 'winter' ||
       body?.theme === 'meadow' ||
@@ -3989,6 +4072,7 @@ async function startServer() {
             worldAccess: existing.worldAccess,
             worldClanAccess: existing.worldClanAccess,
             smallLocks: existing.smallLocks,
+            signs: existing.signs,
             theme: existing.theme,
             updatedAt: existing.updatedAt,
           },
@@ -4494,11 +4578,9 @@ async function startServer() {
   });
 
   const flushAndExit = () => {
-    if (!saveDebounceTimer) {
-      process.exit(0);
-      return;
-    }
-    void saveStore().finally(() => process.exit(0));
+    const waitPromise =
+      saveDebounceTimer || storeDirtySinceLastWrite ? saveStore() : saveQueue;
+    void waitPromise.catch(() => {}).finally(() => process.exit(0));
   };
   process.once('SIGINT', flushAndExit);
   process.once('SIGTERM', flushAndExit);
