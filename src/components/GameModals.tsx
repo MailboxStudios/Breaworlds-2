@@ -13,6 +13,7 @@ import {
   ClanData,
   ClanSummary,
   isCreatorMod,
+  isStudioFounder,
   PlayerProfile,
   TradeSessionState,
   VendingCurrency,
@@ -606,8 +607,7 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
   const currentGems = player.gems;
   const ownedWorldLocks = player.inventory.world_lock || 0;
   const ownedTitaniumLocks = player.inventory.titanium_lock || 0;
-  const isViewerMod =
-    currentUsername.toLowerCase() === 'mailbox' || currentUsername.toLowerCase() === 'bitdawn';
+  const isViewerMod = isCreatorMod(currentUsername);
   const [accessInput, setAccessInput] = useState('');
   const [selectedClanGrantId, setSelectedClanGrantId] = useState('');
   const [showVendingTab, setShowVendingTab] = useState(target.kind === 'vending');
@@ -637,8 +637,8 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
   const [signDraft, setSignDraft] = useState<string>(target.kind === 'sign' ? target.text : '');
 
   if (target.kind === 'player') {
-    const isFounder =
-      target.username.toLowerCase() === 'mailbox' || target.username.toLowerCase() === 'bitdawn';
+    const isFounder = isCreatorMod(target.username);
+    const isTopFounder = isStudioFounder(target.username);
     const hatName = target.wearables.hat ? ITEMS[target.wearables.hat]?.name : 'None';
     const wingsName = target.wearables.wings ? ITEMS[target.wearables.wings]?.name : 'None';
     const toolName = target.wearables.tool ? ITEMS[target.wearables.tool]?.name : 'None';
@@ -665,7 +665,12 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
                   <span className={isFounder ? 'rainbow-name' : ''}>{target.username}</span>
                 </h2>
                 <p className="text-xs text-[#f3e6b3] font-sans">
-                  {isFounder ? 'Creator · Studio Mod' : 'Breaworlds 2 Builder'} ·{' '}
+                  {isTopFounder
+                    ? 'Creator · Studio Mod'
+                    : isFounder
+                    ? 'Staff · Studio Mod'
+                    : 'Breaworlds 2 Builder'}{' '}
+                  ·{' '}
                   {world.owner &&
                   world.owner.toLowerCase() === target.username.toLowerCase() &&
                   (!world.invisibleLock || target.isSelf || isViewerMod)
@@ -935,7 +940,7 @@ export const WrenchModal: React.FC<WrenchModalProps> = ({
   ) {
     const vend = world.vendingMachines?.[`${target.tx},${target.ty}`];
     const owner = vend?.owner || target.owner;
-    const isVendOwnerMod = owner.toLowerCase() === 'mailbox' || owner.toLowerCase() === 'bitdawn';
+    const isVendOwnerMod = isCreatorMod(owner);
     const isOwner = owner.toLowerCase() === currentUsername.toLowerCase() || isViewerMod;
     const stockItem = vend?.itemId ? ITEMS[vend.itemId] : null;
     const activeItemChoice = vend?.itemId && vend.stock > 0 ? vend.itemId : vendItemId;

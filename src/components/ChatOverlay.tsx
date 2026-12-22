@@ -122,7 +122,7 @@ export const ChatOverlay: React.FC<ChatOverlayProps> = ({
             const modTarget = isCreatorMod(m.target);
             if (m.kind === 'system') {
               const isServerError = m.sender === 'Server';
-              const parts = m.text.split(/\b(Bitdawn|Mailbox)\b/gi);
+              const parts = m.text.split(/\b(Bitdawn|Mailbox|dan)\b/gi);
               return (
                 <div
                   key={m.id}

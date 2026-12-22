@@ -244,7 +244,7 @@ interface StoredLocalAccount {
   profile: PlayerProfile;
 }
 
-const RESERVED_STUDIO_NAMES = new Set(['mailbox', 'bitdawn']);
+const RESERVED_STUDIO_NAMES = new Set(['mailbox', 'bitdawn', 'dan']);
 
 function readLocalAccounts(): Record<string, StoredLocalAccount> {
   try {

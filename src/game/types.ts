@@ -95,10 +95,16 @@ export interface WorldData {
   updatedAt: string;
 }
 
-export function isCreatorMod(username?: string | null): boolean {
+export function isStudioFounder(username?: string | null): boolean {
   if (!username) return false;
   const low = username.toLowerCase();
   return low === 'mailbox' || low === 'bitdawn';
+}
+
+export function isCreatorMod(username?: string | null): boolean {
+  if (!username) return false;
+  const low = username.toLowerCase();
+  return low === 'mailbox' || low === 'bitdawn' || low === 'dan';
 }
 
 export interface WorldSummary {

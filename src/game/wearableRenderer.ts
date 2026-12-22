@@ -44,8 +44,16 @@ export function drawBackWearable(
     // Animated pixel thruster flame
     const flameStep = Math.floor(timeMs / 70) % 3;
     const flameLen = 4 + flameStep * 2;
-    const outerFlame = wItem.id === 'neon_jetpack' ? '#ec4899' : '#f97316';
-    const innerFlame = wItem.id === 'neon_jetpack' ? '#22d3ee' : '#fef08a';
+    const outerFlame =
+      wItem.id === 'neon_jetpack'
+        ? '#ec4899'
+        : wItem.id === 'quantum_jetpack'
+          ? '#6366f1'
+          : '#f97316';
+    const innerFlame =
+      wItem.id === 'neon_jetpack' || wItem.id === 'quantum_jetpack'
+        ? '#22d3ee'
+        : '#fef08a';
     px(ctx, -15, -7, 6, flameLen, outerFlame);
     px(ctx, -14, -7, 4, Math.max(2, flameLen - 2), innerFlame);
     px(ctx, -13, -7, 2, 2, '#ffffff');
@@ -165,6 +173,45 @@ export function drawHeadAndToolWearables(
       px(ctx, -5, -31, 16, 4, hItem.color);
       px(ctx, -4, -30, 12, 1.5, '#cffafe');
       px(ctx, -6, -30, 2, 2, hItem.accentColor);
+    } else if (hItem.id === 'galaxy_crown') {
+      px(ctx, -11, -39, 22, 6, '#0f172a');
+      px(ctx, -11, -45, 4, 7, '#0f172a');
+      px(ctx, -2, -47, 5, 9, '#0f172a');
+      px(ctx, 7, -45, 4, 7, '#0f172a');
+      px(ctx, -10, -38, 20, 4, hItem.color);
+      px(ctx, -10, -44, 3, 6, '#6d28d9');
+      px(ctx, -1, -46, 3, 8, '#7c3aed');
+      px(ctx, 8, -44, 2, 6, '#6d28d9');
+      // Neon cosmic stars & center orb
+      px(ctx, -1, -38, 3, 3, hItem.accentColor);
+      px(ctx, 0, -38, 1, 1, '#ffffff');
+      px(ctx, -7, -37, 2, 2, '#f472b6');
+      px(ctx, 6, -37, 2, 2, '#f472b6');
+      px(ctx, 0, -45, 1, 1, '#fef08a');
+    } else if (hItem.id === 'samurai_helm') {
+      // Kabuto dome + flared neck guard
+      px(ctx, -12, -37, 24, 5, '#0f172a');
+      px(ctx, -10, -42, 20, 6, '#0f172a');
+      px(ctx, -11, -36, 22, 3, hItem.color);
+      px(ctx, -9, -41, 18, 5, hItem.color);
+      px(ctx, -8, -40, 6, 1.5, '#64748b');
+      // Gold crescent crest
+      px(ctx, -5, -46, 3, 4, hItem.accentColor);
+      px(ctx, 3, -46, 3, 4, hItem.accentColor);
+      px(ctx, -2, -43, 5, 3, hItem.accentColor);
+      px(ctx, 0, -42, 2, 2, '#fef9c3');
+    } else if (hItem.id === 'dragon_helm') {
+      // Crimson horned dragon helm
+      px(ctx, -11, -42, 22, 9, '#0f172a');
+      px(ctx, -10, -41, 20, 7, hItem.color);
+      // Curved golden horns
+      px(ctx, -13, -46, 4, 5, '#0f172a');
+      px(ctx, 9, -46, 4, 5, '#0f172a');
+      px(ctx, -12, -45, 2, 4, hItem.accentColor);
+      px(ctx, 10, -45, 2, 4, hItem.accentColor);
+      // Crest ridge + glowing visor eye
+      px(ctx, -1, -44, 3, 5, hItem.accentColor);
+      px(ctx, 2, -36, 5, 2, '#fef08a');
     }
 
     ctx.restore();
@@ -176,14 +223,31 @@ export function drawHeadAndToolWearables(
     ctx.translate(punchExtend, 0);
     ctx.scale(facing, 1);
 
-    if (tItem.id === 'laser_drill') {
+    if (tItem.id === 'laser_drill' || tItem.id === 'void_drill') {
       // High-tech drill body + glowing plasma tip
       px(ctx, 7, -23, 12, 8, '#0f172a');
       px(ctx, 8, -22, 9, 6, tItem.color);
       px(ctx, 10, -21, 5, 2, tItem.accentColor);
       px(ctx, 17, -21, 5, 4, '#0f172a');
-      px(ctx, 18, -20, 3, 2, '#fef08a');
+      px(ctx, 18, -20, 3, 2, tItem.id === 'void_drill' ? '#22d3ee' : '#fef08a');
       px(ctx, 9, -15, 3, 4, '#334155');
+    } else if (tItem.id === 'obsidian_hammer') {
+      // Heavy crystal warhammer
+      px(ctx, 9, -27, 4, 15, '#0f172a');
+      px(ctx, 10, -26, 2, 13, '#64748b');
+      px(ctx, 5, -34, 12, 9, '#0f172a');
+      px(ctx, 6, -33, 10, 7, tItem.color);
+      px(ctx, 7, -32, 8, 2, tItem.accentColor);
+      px(ctx, 12, -31, 2, 3, '#f3e8ff');
+    } else if (tItem.id === 'galaxy_scythe') {
+      // Cosmic scythe staff & sweeping neon crescent blade
+      px(ctx, 9, -32, 4, 21, '#0f172a');
+      px(ctx, 10, -31, 2, 19, '#6366f1');
+      px(ctx, 8, -35, 13, 5, '#0f172a');
+      px(ctx, 17, -31, 5, 7, '#0f172a');
+      px(ctx, 9, -34, 11, 3, tItem.color);
+      px(ctx, 18, -31, 3, 6, tItem.accentColor);
+      px(ctx, 10, -34, 7, 1, '#e0f2fe');
     } else {
       // Crisp pixel pickaxe (wooden/metal shaft + curved pick head)
       px(ctx, 9, -28, 4, 16, '#0f172a');
@@ -277,8 +341,26 @@ export function drawPixelItemIcon(
         px(ctx, 5, 3, 8, 10, item.color);
         px(ctx, 5, 5, 8, 3, item.accentColor);
         px(ctx, 6, 3, 2, 8, 'rgba(255,255,255,0.3)');
-        px(ctx, 6, 14, 2, 3, item.id === 'neon_jetpack' ? '#22d3ee' : '#f97316');
-        px(ctx, 10, 14, 2, 3, item.id === 'neon_jetpack' ? '#ec4899' : '#facc15');
+        px(
+          ctx,
+          6,
+          14,
+          2,
+          3,
+          item.id === 'neon_jetpack' || item.id === 'quantum_jetpack' ? '#22d3ee' : '#f97316',
+        );
+        px(
+          ctx,
+          10,
+          14,
+          2,
+          3,
+          item.id === 'neon_jetpack'
+            ? '#ec4899'
+            : item.id === 'quantum_jetpack'
+              ? '#818cf8'
+              : '#facc15',
+        );
       } else {
         px(ctx, 1, 3, 6, 6, '#0f172a');
         px(ctx, 4, 5, 7, 8, '#0f172a');
@@ -292,12 +374,26 @@ export function drawPixelItemIcon(
         px(ctx, 10, 7, 3, 3, item.accentColor);
       }
     } else if (item.wearableSlot === 'tool') {
-      if (item.id === 'laser_drill') {
+      if (item.id === 'laser_drill' || item.id === 'void_drill') {
         px(ctx, 2, 5, 11, 8, '#0f172a');
         px(ctx, 3, 6, 9, 6, item.color);
         px(ctx, 12, 7, 4, 4, '#0f172a');
-        px(ctx, 13, 8, 2, 2, '#fef08a');
+        px(ctx, 13, 8, 2, 2, item.id === 'void_drill' ? '#22d3ee' : '#fef08a');
         px(ctx, 5, 7, 5, 2, item.accentColor);
+      } else if (item.id === 'obsidian_hammer') {
+        px(ctx, 8, 8, 3, 8, '#0f172a');
+        px(ctx, 9, 9, 1, 6, '#94a3b8');
+        px(ctx, 3, 2, 12, 7, '#0f172a');
+        px(ctx, 4, 3, 10, 5, item.color);
+        px(ctx, 5, 4, 8, 2, item.accentColor);
+      } else if (item.id === 'galaxy_scythe') {
+        px(ctx, 7, 4, 3, 12, '#0f172a');
+        px(ctx, 8, 5, 1, 10, '#6366f1');
+        px(ctx, 5, 2, 11, 4, '#0f172a');
+        px(ctx, 12, 5, 4, 5, '#0f172a');
+        px(ctx, 6, 3, 9, 2, item.color);
+        px(ctx, 13, 5, 2, 4, item.accentColor);
+        px(ctx, 7, 3, 5, 1, '#e0f2fe');
       } else {
         px(ctx, 8, 5, 3, 11, '#0f172a');
         px(ctx, 9, 6, 1, 9, item.accentColor);
@@ -307,13 +403,30 @@ export function drawPixelItemIcon(
       }
     } else {
       // Hat icons
-      if (item.id === 'winter_crown' || item.id === 'crown_gold') {
+      if (item.id === 'winter_crown' || item.id === 'crown_gold' || item.id === 'galaxy_crown') {
         px(ctx, 2, 5, 14, 9, '#0f172a');
         px(ctx, 3, 6, 3, 7, item.color);
         px(ctx, 7, 5, 4, 8, item.color);
         px(ctx, 12, 6, 3, 7, item.color);
         px(ctx, 3, 10, 12, 3, item.color);
         px(ctx, 8, 10, 2, 2, item.accentColor);
+        if (item.id === 'galaxy_crown') {
+          px(ctx, 4, 7, 1, 1, '#f472b6');
+          px(ctx, 13, 7, 1, 1, '#fef08a');
+        }
+      } else if (item.id === 'samurai_helm') {
+        px(ctx, 2, 7, 14, 7, '#0f172a');
+        px(ctx, 3, 8, 12, 5, item.color);
+        px(ctx, 4, 3, 3, 5, item.accentColor);
+        px(ctx, 11, 3, 3, 5, item.accentColor);
+        px(ctx, 7, 6, 4, 3, item.accentColor);
+      } else if (item.id === 'dragon_helm') {
+        px(ctx, 3, 6, 12, 8, '#0f172a');
+        px(ctx, 4, 7, 10, 6, item.color);
+        px(ctx, 1, 3, 3, 4, item.accentColor);
+        px(ctx, 14, 3, 3, 4, item.accentColor);
+        px(ctx, 8, 4, 2, 4, item.accentColor);
+        px(ctx, 10, 10, 3, 2, '#fef08a');
       } else if (item.id === 'top_hat') {
         px(ctx, 2, 12, 14, 3, '#0f172a');
         px(ctx, 4, 3, 10, 10, '#0f172a');

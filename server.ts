@@ -110,6 +110,7 @@ interface StoredAccount {
 }
 
 const STUDIO_GEM_BONUS_ACCOUNTS = new Set(['mailbox', 'bitdawn']);
+const STUDIO_STAFF_ACCOUNTS = new Set(['mailbox', 'bitdawn', 'dan']);
 const STUDIO_GEM_BONUS_AMOUNT = 1000000;
 const STARTER_GEMS = 200;
 const INVISIBLE_OWNED_WORLDS: Record<string, 'Mailbox' | 'Bitdawn'> = {
@@ -140,6 +141,10 @@ function getStudioPasswordFromEnv(key: string): string | null {
   }
   if (key === 'bitdawn') {
     const val = process.env.BITDAWN_PASSWORD?.trim();
+    return val ? val : null;
+  }
+  if (key === 'dan') {
+    const val = process.env.DAN_PASSWORD?.trim();
     return val ? val : null;
   }
   return null;
@@ -539,8 +544,9 @@ async function loadStore(): Promise<void> {
       dirty = true;
     }
   }
-  for (const key of STUDIO_GEM_BONUS_ACCOUNTS) {
-    const displayName = key === 'mailbox' ? 'Mailbox' : 'Bitdawn';
+  for (const key of STUDIO_STAFF_ACCOUNTS) {
+    const displayName = key === 'mailbox' ? 'Mailbox' : key === 'bitdawn' ? 'Bitdawn' : 'dan';
+    const isFounderBonus = STUDIO_GEM_BONUS_ACCOUNTS.has(key);
     const envPw = getStudioPasswordFromEnv(key);
     let acc = store.accounts[key];
     if (!acc) {
@@ -550,11 +556,11 @@ async function loadStore(): Promise<void> {
         email: `${key}@bitdawn.local`,
         passwordHash: envPw ? hashPassword(envPw, salt) : null,
         salt,
-        studioGemBonusApplied: true,
+        studioGemBonusApplied: isFounderBonus,
         profile: {
           username: displayName,
           email: `${key}@bitdawn.local`,
-          gems: STUDIO_GEM_BONUS_AMOUNT,
+          gems: isFounderBonus ? STUDIO_GEM_BONUS_AMOUNT : STARTER_GEMS,
           inventory: defaultStarterInventory(),
           wearables: { hat: null, wings: null, tool: null },
           discoveredSplices: [],
@@ -564,7 +570,7 @@ async function loadStore(): Promise<void> {
       store.accounts[key] = acc;
       dirty = true;
     } else {
-      if (!acc.studioGemBonusApplied || (acc.profile.gems || 0) < STUDIO_GEM_BONUS_AMOUNT) {
+      if (isFounderBonus && (!acc.studioGemBonusApplied || (acc.profile.gems || 0) < STUDIO_GEM_BONUS_AMOUNT)) {
         acc.profile.gems = Math.max(acc.profile.gems || 0, STUDIO_GEM_BONUS_AMOUNT);
         acc.studioGemBonusApplied = true;
         dirty = true;
@@ -634,7 +640,7 @@ function getAuthAccount(req: express.Request): StoredAccount | null {
 
 function isModAccount(account: StoredAccount | null): boolean {
   if (!account) return false;
-  return STUDIO_GEM_BONUS_ACCOUNTS.has(account.username.toLowerCase());
+  return STUDIO_STAFF_ACCOUNTS.has(account.username.toLowerCase());
 }
 
 function getPlayerClan(username?: string | null): StoredClan | null {
@@ -792,7 +798,7 @@ async function startServer() {
     }
 
     const key = usernameRaw.toLowerCase();
-    if (STUDIO_GEM_BONUS_ACCOUNTS.has(key)) {
+    if (STUDIO_STAFF_ACCOUNTS.has(key)) {
       res.status(403).json({
         error: 'That studio account is reserved. Use the Login tab with your account password.',
       });
@@ -869,7 +875,7 @@ async function startServer() {
       return;
     }
 
-    if (STUDIO_GEM_BONUS_ACCOUNTS.has(key)) {
+    if (STUDIO_STAFF_ACCOUNTS.has(key)) {
       const envPw = getStudioPasswordFromEnv(key);
       if (!envPw && account.passwordHash === null) {
         res.status(403).json({
@@ -878,12 +884,15 @@ async function startServer() {
         return;
       }
       const expectedHash = envPw ? hashPassword(envPw, account.salt) : account.passwordHash!;
-      const candidate = hashPassword(passwordRaw, account.salt);
-      const valid = crypto.timingSafeEqual(
-        Buffer.from(candidate, 'hex'),
-        Buffer.from(expectedHash, 'hex'),
-      );
-      if (!valid) {
+      const expectedBuf = Buffer.from(expectedHash, 'hex');
+      const candidateRaw = hashPassword(passwordRaw, account.salt);
+      const trimmedPw = passwordRaw.trim();
+      const validRaw = crypto.timingSafeEqual(Buffer.from(candidateRaw, 'hex'), expectedBuf);
+      const validTrimmed =
+        !validRaw && trimmedPw.length > 0 && trimmedPw !== passwordRaw
+          ? crypto.timingSafeEqual(Buffer.from(hashPassword(trimmedPw, account.salt), 'hex'), expectedBuf)
+          : false;
+      if (!validRaw && !validTrimmed) {
         res.status(401).json({ error: 'Incorrect password. Please try again.' });
         return;
       }
@@ -893,12 +902,15 @@ async function startServer() {
       });
       return;
     } else {
-      const candidate = hashPassword(passwordRaw, account.salt);
-      const valid = crypto.timingSafeEqual(
-        Buffer.from(candidate, 'hex'),
-        Buffer.from(account.passwordHash, 'hex'),
-      );
-      if (!valid) {
+      const expectedBuf = Buffer.from(account.passwordHash, 'hex');
+      const candidateRaw = hashPassword(passwordRaw, account.salt);
+      const trimmedPw = passwordRaw.trim();
+      const validRaw = crypto.timingSafeEqual(Buffer.from(candidateRaw, 'hex'), expectedBuf);
+      const validTrimmed =
+        !validRaw && trimmedPw.length > 0 && trimmedPw !== passwordRaw
+          ? crypto.timingSafeEqual(Buffer.from(hashPassword(trimmedPw, account.salt), 'hex'), expectedBuf)
+          : false;
+      if (!validRaw && !validTrimmed) {
         res.status(401).json({ error: 'Incorrect password. Please try again.' });
         return;
       }
@@ -921,7 +933,7 @@ async function startServer() {
       return;
     }
     const found = Object.values(store.accounts).find((acc) => acc.email === emailRaw);
-    if (found && !STUDIO_GEM_BONUS_ACCOUNTS.has(found.username.toLowerCase())) {
+    if (found && !STUDIO_STAFF_ACCOUNTS.has(found.username.toLowerCase())) {
       const recoveryToken = `BW-${crypto.randomBytes(5).toString('hex')}`;
       found.passwordHash = hashPassword(recoveryToken, found.salt);
       await saveStore();
@@ -1784,7 +1796,7 @@ async function startServer() {
       return;
     }
     const mute = store.mutedUsers?.[userKey];
-    if (mute && mute.until > Date.now() && !STUDIO_GEM_BONUS_ACCOUNTS.has(userKey)) {
+    if (mute && mute.until > Date.now() && !STUDIO_STAFF_ACCOUNTS.has(userKey)) {
       const minsLeft = Math.max(1, Math.ceil((mute.until - Date.now()) / 60000));
       res.status(403).json({ error: `You are muted by ${mute.mutedBy} (${minsLeft}m left).` });
       return;
@@ -1925,7 +1937,7 @@ async function startServer() {
     for (const wName of allWorldNames) {
       for (const p of pruneAndGetPlayers(wName)) {
         const key = p.username.toLowerCase();
-        if (STUDIO_GEM_BONUS_ACCOUNTS.has(key) && !staffMap.has(key)) {
+        if (STUDIO_STAFF_ACCOUNTS.has(key) && !staffMap.has(key)) {
           staffMap.set(key, { username: p.username, world: wName });
         }
       }
@@ -1933,7 +1945,7 @@ async function startServer() {
       if (subs) {
         for (const sub of subs) {
           const key = sub.username.toLowerCase();
-          if (STUDIO_GEM_BONUS_ACCOUNTS.has(key) && !staffMap.has(key)) {
+          if (STUDIO_STAFF_ACCOUNTS.has(key) && !staffMap.has(key)) {
             staffMap.set(key, { username: sub.username, world: wName });
           }
         }
@@ -1943,7 +1955,7 @@ async function startServer() {
         for (const sub of wsSubs) {
           if (sub.ws.readyState !== WebSocket.OPEN) continue;
           const key = sub.username.toLowerCase();
-          if (STUDIO_GEM_BONUS_ACCOUNTS.has(key) && !staffMap.has(key)) {
+          if (STUDIO_STAFF_ACCOUNTS.has(key) && !staffMap.has(key)) {
             staffMap.set(key, { username: sub.username, world: wName });
           }
         }
@@ -2210,7 +2222,7 @@ async function startServer() {
       return;
     }
     const mute = store.mutedUsers?.[userKey];
-    if (mute && mute.until > Date.now() && !STUDIO_GEM_BONUS_ACCOUNTS.has(userKey)) {
+    if (mute && mute.until > Date.now() && !STUDIO_STAFF_ACCOUNTS.has(userKey)) {
       const minsLeft = Math.max(1, Math.ceil((mute.until - Date.now()) / 60000));
       res.status(403).json({ error: `You are muted by ${mute.mutedBy} (${minsLeft}m left).` });
       return;
@@ -2368,7 +2380,7 @@ async function startServer() {
   app.post('/api/mod/find', async (req, res) => {
     const account = getAuthAccount(req);
     if (!isModAccount(account) || !account) {
-      res.status(403).json({ error: 'Only Studio Mods (Mailbox / Bitdawn) can use /find.' });
+      res.status(403).json({ error: 'Only Studio Mods (Mailbox / Bitdawn / dan) can use /find.' });
       return;
     }
     const itemId = typeof req.body?.itemId === 'string' ? req.body.itemId.trim().slice(0, 48) : '';
@@ -2386,7 +2398,7 @@ async function startServer() {
   app.post('/api/mod/command', async (req, res) => {
     const account = getAuthAccount(req);
     if (!isModAccount(account) || !account) {
-      res.status(403).json({ error: 'Only Studio Mods (Mailbox / Bitdawn) can use mod commands.' });
+      res.status(403).json({ error: 'Only Studio Mods (Mailbox / Bitdawn / dan) can use mod commands.' });
       return;
     }
     const command = typeof req.body?.command === 'string' ? req.body.command.toLowerCase() : '';
@@ -2647,8 +2659,8 @@ async function startServer() {
       return;
     }
 
-    if (STUDIO_GEM_BONUS_ACCOUNTS.has(targetKey)) {
-      res.status(400).json({ error: 'Cannot moderate another Studio Founder.' });
+    if (STUDIO_STAFF_ACCOUNTS.has(targetKey)) {
+      res.status(400).json({ error: 'Cannot moderate another Studio Staff member.' });
       return;
     }
 
@@ -2792,8 +2804,8 @@ async function startServer() {
       res.status(400).json({ error: 'You cannot kick yourself.' });
       return;
     }
-    if (STUDIO_GEM_BONUS_ACCOUNTS.has(targetLower)) {
-      res.status(403).json({ error: 'You cannot kick a Studio Founder.' });
+    if (STUDIO_STAFF_ACCOUNTS.has(targetLower)) {
+      res.status(403).json({ error: 'You cannot kick a Studio Staff member.' });
       return;
     }
     const w = store.worlds[clean];
@@ -3386,7 +3398,7 @@ async function startServer() {
     await saveStore();
 
     // Notify online Studio Mods immediately
-    for (const modName of STUDIO_GEM_BONUS_ACCOUNTS) {
+    for (const modName of STUDIO_STAFF_ACCOUNTS) {
       sendDirectEventToUser(modName, 'chat', {
         message: {
           id: `rep_alert_${now}_${modName}`,

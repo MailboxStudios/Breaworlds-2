@@ -39,6 +39,7 @@ interface GameCanvasProps {
   onHealthChange: (hp: number) => void;
   onRespawnTrigger?: number;
   showRadar?: boolean;
+  onFpsChange?: (fps: number) => void;
 }
 
 interface DroppedEntity {
@@ -109,6 +110,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   onHealthChange,
   onRespawnTrigger = 0,
   showRadar = true,
+  onFpsChange,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -129,6 +131,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   const onToastRef = useRef(onToast);
   const onHealthChangeRef = useRef(onHealthChange);
   const showRadarRef = useRef<boolean>(showRadar);
+  const onFpsChangeRef = useRef(onFpsChange);
   const heldKeysRef = useRef<Set<string>>(new Set());
   const touchControlsRef = useRef<{ left: boolean; right: boolean; jump: boolean; punch: boolean }>({
     left: false,
@@ -180,6 +183,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   useEffect(() => {
     showRadarRef.current = showRadar;
   }, [showRadar]);
+
+  useEffect(() => {
+    onFpsChangeRef.current = onFpsChange;
+  }, [onFpsChange]);
 
   useEffect(() => {
     pausedRef.current = paused;
@@ -1123,12 +1130,29 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
     let rafId = 0;
     let lastTime = performance.now();
+    let fpsFrames = 0;
+    let fpsAccum = 0;
+    let lastReportedFps = -1;
 
     const frame = (now: number) => {
       rafId = requestAnimationFrame(frame);
       const rawDt = (now - lastTime) / 1000;
       lastTime = now;
       const dt = Math.min(rawDt, 0.05);
+
+      if (rawDt > 0 && rawDt < 1) {
+        fpsFrames++;
+        fpsAccum += rawDt;
+        if (fpsAccum >= 0.4) {
+          const measuredFps = Math.max(1, Math.min(240, Math.round(fpsFrames / fpsAccum)));
+          fpsFrames = 0;
+          fpsAccum = 0;
+          if (measuredFps !== lastReportedFps) {
+            lastReportedFps = measuredFps;
+            onFpsChangeRef.current?.(measuredFps);
+          }
+        }
+      }
 
       const s = simRef.current;
       const w = worldRef.current;
@@ -1570,21 +1594,25 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       if (!cachedSkyGrad || cachedSkyTheme !== w.theme || cachedSkyHeight !== viewH) {
         const g = ctx.createLinearGradient(0, 0, 0, viewH);
         if (w.theme === 'winter') {
-          g.addColorStop(0, '#131d36');
-          g.addColorStop(0.55, '#274372');
-          g.addColorStop(1, '#5882b0');
+          g.addColorStop(0, '#0c162c');
+          g.addColorStop(0.42, '#1d3763');
+          g.addColorStop(0.78, '#3f689c');
+          g.addColorStop(1, '#79a6d2');
         } else if (w.theme === 'cavern') {
-          g.addColorStop(0, '#191423');
-          g.addColorStop(0.6, '#2b223d');
-          g.addColorStop(1, '#473659');
+          g.addColorStop(0, '#120d1d');
+          g.addColorStop(0.48, '#241a38');
+          g.addColorStop(0.85, '#3b2b52');
+          g.addColorStop(1, '#533b66');
         } else if (w.theme === 'sky') {
-          g.addColorStop(0, '#1e3a8a');
-          g.addColorStop(0.6, '#3b82f6');
-          g.addColorStop(1, '#93c5fd');
+          g.addColorStop(0, '#1d3f8f');
+          g.addColorStop(0.45, '#3b82f6');
+          g.addColorStop(0.8, '#7dd3fc');
+          g.addColorStop(1, '#e0f2fe');
         } else {
-          g.addColorStop(0, '#1e40af');
-          g.addColorStop(0.55, '#38bdf8');
-          g.addColorStop(1, '#bae6fd');
+          g.addColorStop(0, '#1e4ea8');
+          g.addColorStop(0.45, '#38bdf8');
+          g.addColorStop(0.82, '#93e1fc');
+          g.addColorStop(1, '#e0f7ff');
         }
         cachedSkyGrad = g;
         cachedSkyTheme = w.theme;
@@ -1622,50 +1650,72 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         ctx.arc(moonX, moonY, 22, 0, Math.PI * 2);
         ctx.fill();
 
-        // Subtle northern aurora ribbon
+        // Subtle northern aurora dual ribbon
         ctx.save();
-        const auroraGrad = ctx.createLinearGradient(0, viewH * 0.06, 0, viewH * 0.28);
+        const auroraGrad = ctx.createLinearGradient(0, viewH * 0.04, 0, viewH * 0.3);
         auroraGrad.addColorStop(0, 'rgba(52, 211, 153, 0)');
-        auroraGrad.addColorStop(0.5, 'rgba(56, 189, 248, 0.14)');
-        auroraGrad.addColorStop(1, 'rgba(16, 185, 129, 0)');
+        auroraGrad.addColorStop(0.45, 'rgba(52, 211, 153, 0.14)');
+        auroraGrad.addColorStop(0.7, 'rgba(56, 189, 248, 0.16)');
+        auroraGrad.addColorStop(1, 'rgba(129, 140, 248, 0)');
         ctx.fillStyle = auroraGrad;
         ctx.beginPath();
-        ctx.moveTo(0, viewH * 0.26);
+        ctx.moveTo(0, viewH * 0.28);
         for (let ax = 0; ax <= viewW + 80; ax += 80) {
-          const ay = viewH * 0.14 + Math.sin(ax * 0.008 + nowPerf * 0.0007) * 20;
+          const ay = viewH * 0.13 + Math.sin(ax * 0.008 + nowPerf * 0.0007) * 20;
           ctx.lineTo(ax, ay);
         }
-        ctx.lineTo(viewW, viewH * 0.3);
-        ctx.lineTo(0, viewH * 0.3);
+        ctx.lineTo(viewW, viewH * 0.32);
+        ctx.lineTo(0, viewH * 0.32);
         ctx.closePath();
         ctx.fill();
         ctx.restore();
       } else if (w.theme === 'sky' || w.theme === 'meadow') {
         const sunX = viewW * 0.78 - s.camX * 0.025;
         const sunY = viewH * 0.18;
-        const sunGlow = ctx.createRadialGradient(sunX, sunY, 12, sunX, sunY, 110);
-        sunGlow.addColorStop(0, 'rgba(254, 240, 138, 0.55)');
-        sunGlow.addColorStop(0.45, 'rgba(253, 224, 71, 0.18)');
+        // Soft diagonal sunbeams
+        ctx.save();
+        ctx.fillStyle = 'rgba(254, 249, 195, 0.075)';
+        for (let r = 0; r < 3; r++) {
+          const rx = sunX - 40 - r * 140 + Math.sin(nowPerf * 0.0004 + r) * 18;
+          ctx.beginPath();
+          ctx.moveTo(rx, 0);
+          ctx.lineTo(rx + 65, 0);
+          ctx.lineTo(rx - 190, viewH);
+          ctx.lineTo(rx - 280, viewH);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
+
+        const sunGlow = ctx.createRadialGradient(sunX, sunY, 12, sunX, sunY, 130);
+        sunGlow.addColorStop(0, 'rgba(254, 240, 138, 0.65)');
+        sunGlow.addColorStop(0.4, 'rgba(253, 224, 71, 0.2)');
         sunGlow.addColorStop(1, 'rgba(253, 224, 71, 0)');
         ctx.fillStyle = sunGlow;
         ctx.beginPath();
-        ctx.arc(sunX, sunY, 110, 0, Math.PI * 2);
+        ctx.arc(sunX, sunY, 130, 0, Math.PI * 2);
         ctx.fill();
         ctx.fillStyle = '#fef9c3';
         ctx.beginPath();
         ctx.arc(sunX, sunY, 24, 0, Math.PI * 2);
         ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(sunX - 4, sunY - 4, 14, 0, Math.PI * 2);
+        ctx.fill();
 
-        // Soft layered pixel clouds with highlight & underside shade
+        // Soft layered pixel clouds with warm crown & underside shade
         for (let c = 0; c < 6; c++) {
           const span = viewW + 280;
           const cx = Math.round((((c * 260 + nowPerf * 0.008 - s.camX * 0.08) % span) + span) % span - 140);
           const cy = Math.round(viewH * (0.12 + (c % 3) * 0.08));
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.8)';
           ctx.fillRect(cx + 8, cy - 10, 56, 12);
           ctx.fillRect(cx + 18, cy - 16, 32, 8);
           ctx.fillRect(cx, cy, 80, 14);
-          ctx.fillStyle = 'rgba(186, 230, 253, 0.45)';
+          ctx.fillStyle = 'rgba(254, 252, 232, 0.5)';
+          ctx.fillRect(cx + 18, cy - 16, 28, 3);
+          ctx.fillStyle = 'rgba(186, 230, 253, 0.48)';
           ctx.fillRect(cx + 4, cy + 12, 72, 5);
         }
       } else if (w.theme === 'cavern') {
@@ -1722,14 +1772,29 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         ctx.stroke();
       }
 
-      // Closer parallax ridge + winter pine silhouettes
+      // Subtle atmospheric horizon haze separating mountain ranges
+      const hazeGrad = ctx.createLinearGradient(0, viewH * 0.42, 0, viewH * 0.72);
+      if (w.theme === 'winter') {
+        hazeGrad.addColorStop(0, 'rgba(186, 230, 253, 0)');
+        hazeGrad.addColorStop(1, 'rgba(186, 230, 253, 0.14)');
+      } else if (w.theme === 'cavern') {
+        hazeGrad.addColorStop(0, 'rgba(139, 92, 246, 0)');
+        hazeGrad.addColorStop(1, 'rgba(139, 92, 246, 0.1)');
+      } else {
+        hazeGrad.addColorStop(0, 'rgba(224, 242, 254, 0)');
+        hazeGrad.addColorStop(1, 'rgba(224, 242, 254, 0.22)');
+      }
+      ctx.fillStyle = hazeGrad;
+      ctx.fillRect(0, viewH * 0.42, viewW, viewH * 0.3);
+
+      // Closer parallax ridge + pine silhouettes for winter & meadow
       const nearShift = (s.camX * 0.18) % 192;
       ctx.fillStyle =
         w.theme === 'winter'
           ? 'rgba(16, 28, 52, 0.78)'
           : w.theme === 'cavern'
           ? 'rgba(20, 14, 34, 0.82)'
-          : 'rgba(15, 36, 66, 0.38)';
+          : 'rgba(15, 42, 68, 0.38)';
       ctx.beginPath();
       ctx.moveTo(0, viewH);
       for (let mx = -160; mx <= viewW + 240; mx += 96) {
@@ -1741,21 +1806,22 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       ctx.closePath();
       ctx.fill();
 
-      if (w.theme === 'winter') {
+      if (w.theme === 'winter' || w.theme === 'meadow') {
+        const isWin = w.theme === 'winter';
         for (let mx = -120; mx <= viewW + 200; mx += 84) {
           const pxX = Math.round(mx - ((s.camX * 0.22) % 168));
           const baseY = Math.round(viewH * 0.57 + Math.cos((mx + s.camX * 0.18) * 0.013) * 34);
-          ctx.fillStyle = 'rgba(12, 22, 42, 0.82)';
+          ctx.fillStyle = isWin ? 'rgba(12, 22, 42, 0.82)' : 'rgba(20, 62, 50, 0.42)';
           ctx.fillRect(pxX - 10, baseY - 10, 20, 14);
           ctx.fillRect(pxX - 7, baseY - 22, 14, 12);
           ctx.fillRect(pxX - 4, baseY - 32, 8, 10);
-          ctx.fillStyle = 'rgba(224, 242, 254, 0.32)';
+          ctx.fillStyle = isWin ? 'rgba(224, 242, 254, 0.32)' : 'rgba(134, 239, 172, 0.22)';
           ctx.fillRect(pxX - 4, baseY - 32, 6, 3);
           ctx.fillRect(pxX - 7, baseY - 22, 8, 2);
         }
       }
 
-      // Ambient snowfall / motes
+      // Ambient snowfall / sunlit pollen / cavern spores
       if (w.theme === 'winter' || w.theme === 'sky') {
         for (let i = 0; i < s.flakes.length; i++) {
           const f = s.flakes[i];
@@ -1763,10 +1829,18 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           ctx.fillStyle = i % 3 === 0 ? 'rgba(255, 255, 255, 0.85)' : 'rgba(203, 228, 255, 0.52)';
           ctx.fillRect(Math.round(f.x), Math.round(f.y), sz, sz);
         }
+      } else if (w.theme === 'meadow') {
+        for (let i = 0; i < s.flakes.length; i += 2) {
+          const f = s.flakes[i];
+          const pulse = 0.25 + 0.35 * Math.abs(Math.sin(nowPerf * 0.002 + i));
+          ctx.fillStyle = i % 4 === 0 ? `rgba(254, 249, 195, ${pulse})` : `rgba(255, 255, 255, ${pulse * 0.8})`;
+          ctx.fillRect(Math.round(f.x), Math.round(f.y), 2.5, 2.5);
+        }
       } else if (w.theme === 'cavern') {
         for (let i = 0; i < s.flakes.length; i += 2) {
           const f = s.flakes[i];
-          ctx.fillStyle = i % 4 === 0 ? 'rgba(192, 132, 252, 0.45)' : 'rgba(56, 189, 248, 0.35)';
+          const pulse = 0.3 + 0.3 * Math.abs(Math.sin(nowPerf * 0.0025 + i));
+          ctx.fillStyle = i % 4 === 0 ? `rgba(192, 132, 252, ${pulse})` : `rgba(56, 189, 248, ${pulse * 0.9})`;
           ctx.fillRect(Math.round(f.x), Math.round(f.y), 2.5, 2.5);
         }
       }
@@ -1798,19 +1872,21 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         ctx.fillRect(0, 0, w.width * TILE_SIZE, w.height * TILE_SIZE);
       }
 
-      // Subtle cast shadows directly beneath solid blocks
-      ctx.fillStyle = 'rgba(8, 12, 24, 0.22)';
+      // Contact ambient occlusion shadows beneath solid blocks & beside walls
+      ctx.fillStyle = 'rgba(6, 10, 22, 0.24)';
       for (let ty = Math.max(1, startRow); ty <= endRow; ty++) {
         for (let tx = startCol; tx <= endCol; tx++) {
-          const tileAbove = w.tiles[(ty - 1) * w.width + tx];
           const curTile = w.tiles[ty * w.width + tx];
-          if (
-            tileAbove &&
-            tileAbove !== 'air' &&
-            ITEMS[tileAbove]?.solid &&
-            (!curTile || curTile === 'air' || !ITEMS[curTile]?.solid)
-          ) {
-            ctx.fillRect(tx * TILE_SIZE, ty * TILE_SIZE, TILE_SIZE, 5);
+          if (curTile && curTile !== 'air' && ITEMS[curTile]?.solid) continue;
+          const tileAbove = w.tiles[(ty - 1) * w.width + tx];
+          if (tileAbove && tileAbove !== 'air' && ITEMS[tileAbove]?.solid) {
+            ctx.fillRect(tx * TILE_SIZE, ty * TILE_SIZE, TILE_SIZE, 6);
+          }
+          if (tx > 0) {
+            const tileLeft = w.tiles[ty * w.width + (tx - 1)];
+            if (tileLeft && tileLeft !== 'air' && ITEMS[tileLeft]?.solid) {
+              ctx.fillRect(tx * TILE_SIZE, ty * TILE_SIZE, 4, TILE_SIZE);
+            }
           }
         }
       }
@@ -1871,15 +1947,21 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             const wave = Math.sin(nowPerf * 0.0045 + tx * 0.9) * 2;
             const airAbove = ty > 0 && w.tiles[(ty - 1) * w.width + tx] === 'air';
             const topY = airAbove ? y + 3 + wave * 0.45 : y;
-            ctx.fillStyle = 'rgba(14, 165, 233, 0.56)';
+            const wGrad = ctx.createLinearGradient(x, topY, x, y + TILE_SIZE);
+            wGrad.addColorStop(0, airAbove ? 'rgba(56, 189, 248, 0.62)' : 'rgba(14, 165, 233, 0.56)');
+            wGrad.addColorStop(1, 'rgba(3, 105, 161, 0.68)');
+            ctx.fillStyle = wGrad;
             ctx.fillRect(x, topY, TILE_SIZE, TILE_SIZE - (topY - y));
             if (airAbove) {
-              ctx.fillStyle = 'rgba(224, 242, 254, 0.72)';
-              ctx.fillRect(x, topY, TILE_SIZE, 4);
+              ctx.fillStyle = 'rgba(224, 242, 254, 0.82)';
+              ctx.fillRect(x, topY, TILE_SIZE, 3);
+              ctx.fillStyle = 'rgba(186, 230, 253, 0.45)';
+              ctx.fillRect(x + 4 + wave * 1.4, topY + 4, 14, 2);
             }
-            ctx.fillStyle = 'rgba(125, 211, 252, 0.25)';
-            ctx.fillRect(x + 6, y + 14, 10, 2);
-            ctx.fillRect(x + 18, y + 24, 10, 2);
+            const causticShift = Math.sin(nowPerf * 0.003 + tx + ty) * 3;
+            ctx.fillStyle = 'rgba(186, 230, 253, 0.24)';
+            ctx.fillRect(x + 6 + causticShift, y + 14, 11, 2);
+            ctx.fillRect(x + 16 - causticShift, y + 25, 11, 2);
             continue;
           }
 
@@ -2005,6 +2087,16 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             const airAbove = ty > 0 && w.tiles[(ty - 1) * w.width + tx] === 'air';
             const sprite = getTileCanvas(tileId, item, airAbove);
             ctx.drawImage(sprite, x, y, TILE_SIZE, TILE_SIZE);
+            if (
+              (tileId === 'diamond_block' || tileId === 'gold_block' || tileId === 'emerald_block') &&
+              Math.floor(nowPerf / 520 + tx * 3 + ty * 7) % 5 === 0
+            ) {
+              ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+              const gx = x + 10 + ((tx * 7 + ty * 3) % 14);
+              const gy = y + 8 + ((tx * 5 + ty * 11) % 14);
+              ctx.fillRect(gx - 1, gy - 4, 2, 8);
+              ctx.fillRect(gx - 4, gy - 1, 8, 2);
+            }
           }
 
           // Hit flash & progressive damage cracks
@@ -2070,21 +2162,35 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           const cx = tx + 18 + sway;
           const cy = trunkTop;
 
-          // Canopy shadow silhouette + outline
+          // Multi-lobed pixel canopy shadow silhouette + outline
           ctx.fillStyle = '#0f172a';
           ctx.beginPath();
           ctx.arc(cx, cy, radius + 1.5, 0, Math.PI * 2);
+          ctx.moveTo(cx - radius * 0.55 + radius * 0.62 + 1.2, cy + radius * 0.15);
+          ctx.arc(cx - radius * 0.55, cy + radius * 0.15, radius * 0.62 + 1.2, 0, Math.PI * 2);
+          ctx.moveTo(cx + radius * 0.55 + radius * 0.62 + 1.2, cy + radius * 0.15);
+          ctx.arc(cx + radius * 0.55, cy + radius * 0.15, radius * 0.62 + 1.2, 0, Math.PI * 2);
           ctx.fill();
 
           ctx.fillStyle = seedItem.color;
           ctx.beginPath();
           ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+          ctx.moveTo(cx - radius * 0.55 + radius * 0.62, cy + radius * 0.15);
+          ctx.arc(cx - radius * 0.55, cy + radius * 0.15, radius * 0.62, 0, Math.PI * 2);
+          ctx.moveTo(cx + radius * 0.55 + radius * 0.62, cy + radius * 0.15);
+          ctx.arc(cx + radius * 0.55, cy + radius * 0.15, radius * 0.62, 0, Math.PI * 2);
           ctx.fill();
 
-          // Upper highlight foliage tuft
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+          // Soft underside shade
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.22)';
           ctx.beginPath();
-          ctx.arc(cx - radius * 0.28, cy - radius * 0.28, radius * 0.55, 0, Math.PI * 2);
+          ctx.arc(cx, cy + radius * 0.35, radius * 0.72, 0, Math.PI);
+          ctx.fill();
+
+          // Upper highlight foliage crown
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.26)';
+          ctx.beginPath();
+          ctx.arc(cx - radius * 0.24, cy - radius * 0.3, radius * 0.52, 0, Math.PI * 2);
           ctx.fill();
 
           if (progress >= 1) {
@@ -2506,6 +2612,21 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       }
 
       ctx.restore();
+
+      // Subtle atmospheric edge vignette so world center pops cleanly
+      const vigR = Math.max(viewW, viewH) * 0.72;
+      const vig = ctx.createRadialGradient(
+        viewW * 0.5,
+        viewH * 0.5,
+        vigR * 0.48,
+        viewW * 0.5,
+        viewH * 0.5,
+        vigR,
+      );
+      vig.addColorStop(0, 'rgba(0, 0, 0, 0)');
+      vig.addColorStop(1, 'rgba(6, 10, 20, 0.22)');
+      ctx.fillStyle = vig;
+      ctx.fillRect(0, 0, viewW, viewH);
 
       // Screen-Space Toggleable World Radar Minimap
       if (showRadarRef.current && viewW >= 540) {

@@ -165,6 +165,7 @@ export default function App() {
   const [showRadar, setShowRadar] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 768 : true,
   );
+  const [fps, setFps] = useState<number>(60);
 
   useEffect(() => {
     setSoundEnabled(gameAudio.isEnabled());
@@ -2961,7 +2962,7 @@ export default function App() {
 
       const isMod =
         Boolean(authToken && !authToken.startsWith('local_')) &&
-        (player.username.toLowerCase() === 'mailbox' || player.username.toLowerCase() === 'bitdawn');
+        isCreatorMod(player.username);
 
       const authHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
       if (authToken && !authToken.startsWith('local_')) authHeaders.Authorization = `Bearer ${authToken}`;
@@ -2981,7 +2982,7 @@ export default function App() {
           }
           if (topic === 'mod' || topic === 'mods' || topic === 'staff') {
             if (!isMod) {
-              appendSystemChat('Mod commands are restricted to Studio Mods (Mailbox / Bitdawn). Type /help for Player & Guild commands.');
+              appendSystemChat('Mod commands are restricted to Studio Mods (Mailbox / Bitdawn / dan). Type /help for Player & Guild commands.');
               return;
             }
             appendSystemChat(
@@ -3338,7 +3339,7 @@ export default function App() {
 
         if (cmd === 'find') {
           if (!isMod) {
-            appendSystemChat('Only Studio Mods (Mailbox / Bitdawn) can use /find.');
+            appendSystemChat('Only Studio Mods (Mailbox / Bitdawn / dan) can use /find.');
             return;
           }
           if (!args) {
@@ -3420,7 +3421,7 @@ export default function App() {
         ]);
         if (modCommands.has(cmd)) {
           if (!isMod) {
-            appendSystemChat(`Only Studio Mods (Mailbox / Bitdawn) can use /${cmd}.`);
+            appendSystemChat(`Only Studio Mods (Mailbox / Bitdawn / dan) can use /${cmd}.`);
             return;
           }
           const mappedCmd = cmd === 'tp' ? 'goto' : cmd === 'notice' ? 'announce' : cmd;
@@ -3634,9 +3635,7 @@ export default function App() {
             appendSystemChat('Usage: /sb <message> (50 Gems, free for studio founders)');
             return;
           }
-          const isFounder =
-            player.username.toLowerCase() === 'mailbox' ||
-            player.username.toLowerCase() === 'bitdawn';
+          const isFounder = isCreatorMod(player.username);
           if (!isFounder && player.gems < 50) {
             appendSystemChat('Super Broadcast costs 50 Gems!');
             return;
@@ -3892,6 +3891,7 @@ export default function App() {
         onHealthChange={handleHealthChange}
         onRespawnTrigger={respawnCounter}
         showRadar={showRadar}
+        onFpsChange={setFps}
       />
 
       {/* Low-Occlusion HUD Overlay (pointer-events-none wrapper, no backdrop-filter) */}
@@ -3922,6 +3922,21 @@ export default function App() {
                 </span>
                 <span className="text-xs font-mono tabular-nums text-emerald-300">
                   {remotePlayers.length + 1} online
+                </span>
+                <span className="text-slate-500" aria-hidden="true">
+                  ·
+                </span>
+                <span
+                  className={`text-xs font-mono tabular-nums ${
+                    fps >= 50
+                      ? 'text-emerald-300'
+                      : fps >= 30
+                      ? 'text-amber-300'
+                      : 'text-rose-300'
+                  }`}
+                  aria-label={`${fps} frames per second`}
+                >
+                  {fps} FPS
                 </span>
                 {offlineSandbox && (
                   <button
